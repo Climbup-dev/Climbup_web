@@ -56,6 +56,11 @@ async function handleLessonProxy(
   const urlObj = new URL(request.url);
   const targetUrl = `${cleanBackend}/api/lessons/${subPath}${urlObj.search}`;
 
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 45000);
+  const onClientAbort = () => controller.abort();
+  request.signal.addEventListener("abort", onClientAbort, { once: true });
+
   try {
     const method = request.method;
     const headers = new Headers();
@@ -68,30 +73,43 @@ async function handleLessonProxy(
     const init: RequestInit = {
       method,
       headers,
-      signal: AbortSignal.timeout(45000),
+      cache: "no-store",
+      signal: controller.signal,
     };
 
     if (method !== "GET" && method !== "HEAD") {
-      init.body = await request.text();
+      const bodyText = await request.text();
+      if (bodyText) {
+        init.body = bodyText;
+      }
     }
 
     const backendRes = await fetch(targetUrl, init);
 
-    // Forward response headers including caching, content-type, content-range
+    // Forward response headers including Content-Length (when unencoded), Content-Range, Accept-Ranges, Retry-After
+    const hasContentEncoding = backendRes.headers.has("content-encoding");
     const resHeaders = new Headers();
     backendRes.headers.forEach((value, key) => {
-      if (!["content-encoding", "content-length", "transfer-encoding"].includes(key.toLowerCase())) {
-        resHeaders.set(key, value);
-      }
+      const lower = key.toLowerCase();
+      if (lower === "content-encoding" || lower === "transfer-encoding") return;
+      if (lower === "content-length" && hasContentEncoding) return;
+      resHeaders.set(key, value);
     });
     resHeaders.set("Access-Control-Allow-Origin", "*");
+    resHeaders.set(
+      "Access-Control-Expose-Headers",
+      "Content-Range, Content-Length, Accept-Ranges, Retry-After"
+    );
 
     return new NextResponse(backendRes.body, {
       status: backendRes.status,
       headers: resHeaders,
     });
   } catch (error: any) {
-    console.error("[Lesson Proxy Error]:", error);
+    if (error?.name === "AbortError" && request.signal.aborted) {
+      return new NextResponse(null, { status: 499 });
+    }
+    console.error("[Lesson Proxy Error]:", error?.message || "Connection error");
     return NextResponse.json(
       {
         status: "error",
@@ -99,6 +117,9 @@ async function handleLessonProxy(
       },
       { status: 503 }
     );
+  } finally {
+    clearTimeout(timeoutId);
+    request.signal.removeEventListener("abort", onClientAbort);
   }
 }
 

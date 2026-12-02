@@ -58,14 +58,22 @@ import { Course, CourseLesson, CourseAssignment } from "@/types/courses";
 import { LectureChatbot } from "@/components/LectureChatbot";
 import StudentAssignmentWorkspace from "@/components/StudentAssignmentWorkspace";
 import { parseTimestampToSeconds } from "@/utils/ragHelpers";
-import { getVideoTypeAndEmbedUrl, getBackendBaseUrl, extractGoogleDriveId } from "@/utils/videoHelpers";
+import {
+  getVideoTypeAndEmbedUrl,
+  getBackendBaseUrl,
+  extractGoogleDriveId,
+  warmMediaConnection,
+  prepareLessonStreamSession,
+  invalidateLessonStreamSession,
+  selectLowestReasonableHlsLevel,
+  attachHlsAbrRampUp,
+  createStartupTimer,
+  type VideoStartupTimer,
+} from "@/utils/videoHelpers";
 import Hls from "hls.js";
 import "@/styles/ClassroomTabs.css";
 
 type TabType = "overview" | "assignments" | "mcqs" | "resources" | "syllabus" | "rag" | "discussions" | "certificate";
-
-// Module-level token cache across client navigations: lessonId -> { token: string, expiresAt: number }
-const STREAM_TOKEN_CACHE = new Map<string, { token: string; expiresAt: number }>();
 
 export default function CourseClassroomClient({ courseId }: { courseId: string }) {
   const router = useRouter();
@@ -169,12 +177,29 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
   const videoRef = useRef<HTMLVideoElement>(null);
   const videoContainerRef = useRef<HTMLDivElement>(null);
   const [videoPlaybackError, setVideoPlaybackError] = useState(false);
+  const [videoErrorMessage, setVideoErrorMessage] = useState("Video playback interrupted or format unsupported.");
   const [isVideoLoading, setIsVideoLoading] = useState(true);
+  const [playbackRetryNonce, setPlaybackRetryNonce] = useState(0);
+
+  // Startup latency measurement & pre-auth coordination refs
+  const startupTimerRef = useRef<VideoStartupTimer | null>(null);
+  const hlsLoadStartedRef = useRef<boolean>(false);
+  const startupLevelRef = useRef<number>(-1);
+  const startupQualityModeRef = useRef<string>("unknown");
+  const sessionReadyRef = useRef<{ signedToken: string | null; preauthorized: boolean } | null>(null);
+  const pendingPlayRef = useRef<boolean>(false);
 
   // Reset video loading state whenever lesson changes
   useEffect(() => {
     setIsVideoLoading(true);
     setVideoPlaybackError(false);
+    setVideoErrorMessage("Video playback interrupted or format unsupported.");
+    setIsPlaying(false);
+    pendingPlayRef.current = false;
+    hlsLoadStartedRef.current = false;
+    startupLevelRef.current = -1;
+    startupQualityModeRef.current = "unknown";
+    sessionReadyRef.current = null;
   }, [activeLesson?.id, activeLesson?.videoUrl]);
 
   // Custom Video Player Controls State & Effective Playback Speed (1x, 1.5x, 2x, etc.)
@@ -201,11 +226,45 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
     setIsSpeedMenuOpen(false);
   };
 
+  const startPlaybackFromUserTap = (startSeconds?: number) => {
+    const video = videoRef.current;
+    if (!video) return;
+
+    setVideoPlaybackError(false);
+    setIsVideoLoading(true);
+
+    const timer = startupTimerRef.current;
+    timer?.markPlayTap();
+    if (sessionReadyRef.current?.signedToken) {
+      timer?.markAuthReady(sessionReadyRef.current.preauthorized);
+    }
+
+    if (hlsInstanceRef.current) {
+      if (!hlsLoadStartedRef.current) {
+        hlsLoadStartedRef.current = true;
+        hlsInstanceRef.current.startLoad(typeof startSeconds === "number" ? startSeconds : -1);
+      }
+      video.play().catch(() => {
+        setIsVideoLoading(false);
+      });
+    } else if (video.src) {
+      // Protected Drive byte-range stream already attached via metadata preload
+      timer?.markFirstMediaRequest("byte_range");
+      video.play().catch(() => {
+        setIsVideoLoading(false);
+      });
+    } else {
+      // Session/manifest still initializing; auto-start as soon as MANIFEST_PARSED fires
+      pendingPlayRef.current = true;
+    }
+  };
+
   const togglePlay = () => {
     if (!videoRef.current) return;
     if (videoRef.current.paused) {
-      videoRef.current.play().catch(() => {});
+      startPlaybackFromUserTap();
     } else {
+      pendingPlayRef.current = false;
       videoRef.current.pause();
     }
   };
@@ -407,6 +466,10 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
 
 
 
+  // Enrollment & Progress (declared before HLS initialization so enrollment changes trigger pre-auth cleanly)
+  const [isEnrolled, setIsEnrolled] = useState(false);
+  const [completedLessonIds, setCompletedLessonIds] = useState<string[]>([]);
+
   // Enterprise Anti-Piracy HLS Streaming Engine (Hls.js with AES-128 crypto decoding)
   const hlsInstanceRef = useRef<Hls | null>(null);
   const mediaRecoveryCountRef = useRef<number>(0);
@@ -421,7 +484,9 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
     const lessonId: string = rawLessonId;
 
     let isDisposed = false;
+    let cleanupAbrRamp: (() => void) | null = null;
     mediaRecoveryCountRef.current = 0;
+    hlsLoadStartedRef.current = false;
 
     // Clean teardown of existing instance to eliminate memory leaks and decoder stalls
     if (hlsInstanceRef.current) {
@@ -434,70 +499,73 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
     }
 
     async function initEncryptedHLS() {
-      if (!isEnrolled && !activeLesson?.is_free_preview) {
+      const isAuthorized = isEnrolled || !!activeLesson?.is_free_preview;
+      if (!isAuthorized) {
         setIsVideoLoading(false);
         return;
       }
-      setIsVideoLoading(true);
+
       const backendBase = getBackendBaseUrl();
+      warmMediaConnection(backendBase);
 
-      // 1. Fetch or reuse cached short-lived signed stream token (instant 0ms playback on revisited lessons)
-      let token = authToken || "";
-      const now = Date.now();
-      const cached = STREAM_TOKEN_CACHE.get(lessonId);
-
-      if (cached && cached.expiresAt > now) {
-        token = cached.token;
-      } else {
-        try {
-          let res = await fetch(`/api/lessons/${lessonId}/stream-token`, {
-            method: "POST",
-            headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
-          });
-          if (!res.ok) {
-            // Direct fallback to backend server if internal Next.js proxy is unavailable
-            res = await fetch(`${backendBase}/api/lessons/${lessonId}/stream-token`, {
-              method: "POST",
-              headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
-            });
-          }
-          if (res.ok) {
-            const d = await res.json();
-            if (d.signed_token) {
-              token = d.signed_token;
-              // Cache for 50 minutes (server TTL is 60 minutes)
-              STREAM_TOKEN_CACHE.set(lessonId, { token, expiresAt: now + 50 * 60 * 1000 });
-            }
-          }
-        } catch (e) {
-          console.warn("[Stream Security] Proxy notice, attempting direct connection:", e);
-          try {
-            const directRes = await fetch(`${backendBase}/api/lessons/${lessonId}/stream-token`, {
-              method: "POST",
-              headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
-            });
-            if (directRes.ok) {
-              const d = await directRes.json();
-              if (d.signed_token) {
-                token = d.signed_token;
-                STREAM_TOKEN_CACHE.set(lessonId, { token, expiresAt: now + 50 * 60 * 1000 });
-              }
-            }
-          } catch (dirErr) {
-            console.warn("[Stream Security] Direct token fetch notice:", dirErr);
-          }
-        }
+      if (!startupTimerRef.current) {
+        startupTimerRef.current = createStartupTimer(lessonId);
       }
+
+      // Only show loading spinner before Play if user already tapped Play/Retry
+      setIsVideoLoading(pendingPlayRef.current);
+
+      // 1. Prepare short-lived, lesson-specific session while lesson page is open
+      const sessionRes = await prepareLessonStreamSession({
+        lessonId,
+        authToken,
+        isAuthorized,
+        backendBase,
+        forceRefresh: playbackRetryNonce > 0,
+      });
 
       if (isDisposed || !videoRef.current) return;
 
-      const tokenParam = token ? `?st=${encodeURIComponent(token)}` : ``;
+      sessionReadyRef.current = {
+        signedToken: sessionRes.signedToken,
+        preauthorized: sessionRes.preauthorized,
+      };
+      if (pendingPlayRef.current) {
+        startupTimerRef.current?.markAuthReady(sessionRes.preauthorized);
+      }
+
+      if (!sessionRes.signedToken) {
+        // Preserve login/enrollment checks: never weaken auth or bypass to unprotected stream
+        if (sessionRes.status === 401 || sessionRes.status === 403) {
+          setIsVideoLoading(false);
+          setVideoErrorMessage(sessionRes.error || "Authorization required to play this lesson.");
+          setVideoPlaybackError(true);
+          return;
+        }
+        const driveId = activeLesson?.videoUrl ? extractGoogleDriveId(activeLesson.videoUrl) : "";
+        if (driveId && authToken && videoRef.current) {
+          startupQualityModeRef.current = "single_mp4_range";
+          videoRef.current.src = `/api/stream/drive/${driveId}`;
+          videoRef.current.preload = "metadata";
+          setVideoPlaybackError(false);
+          setIsVideoLoading(false);
+          if (pendingPlayRef.current) {
+            pendingPlayRef.current = false;
+            startupTimerRef.current?.markFirstMediaRequest("byte_range");
+            videoRef.current.play().catch(() => setIsVideoLoading(false));
+          }
+          return;
+        }
+        setIsVideoLoading(false);
+        setVideoErrorMessage(sessionRes.error || "Unable to authorize video playback. Please retry.");
+        setVideoPlaybackError(true);
+        return;
+      }
+
+      const tokenParam = `?st=${encodeURIComponent(sessionRes.signedToken)}`;
       const hlsUrl = `/api/lessons/${lessonId}/hls/master.m3u8${tokenParam}`;
 
-      // Anti-Piracy Enforcement: Under strict security, raw progressive MP4 fallback is DISABLED
-      // Browser extensions (FetchV, IDM, Video DownloadHelper) sniff .mp4 URLs to offer download buttons.
-      // Playback is strictly maintained via encrypted HLS blob streams (blob:http://...).
-      const fallbackToDirectStream = () => {
+      const fallbackToProtectedDriveStream = () => {
         if (isDisposed || !videoRef.current) return;
         if (hlsInstanceRef.current) {
           try {
@@ -509,14 +577,20 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
         }
         const driveId = activeLesson?.videoUrl ? extractGoogleDriveId(activeLesson.videoUrl) : "";
         if (driveId && videoRef.current) {
+          startupQualityModeRef.current = "single_mp4_range";
           videoRef.current.src = `/api/stream/drive/${driveId}${tokenParam}`;
-          videoRef.current.load();
-          videoRef.current.play().catch(() => {});
-          setIsVideoLoading(false);
+          videoRef.current.preload = "metadata";
           setVideoPlaybackError(false);
+          setIsVideoLoading(false);
+          if (pendingPlayRef.current || hlsLoadStartedRef.current) {
+            pendingPlayRef.current = false;
+            startupTimerRef.current?.markFirstMediaRequest("byte_range");
+            videoRef.current.play().catch(() => setIsVideoLoading(false));
+          }
           return;
         }
         setIsVideoLoading(false);
+        setVideoErrorMessage("Video stream could not be started. Please check your connection and retry.");
         setVideoPlaybackError(true);
       };
 
@@ -524,15 +598,17 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
         let networkRetries = 0;
         const hls = new Hls({
           enableWorker: true,
+          autoStartLoad: false,                  // Metadata/playlist only before Play tap; start segments on Play
           lowLatencyMode: false,
-          startFragPrefetch: true,               // Prefetch next segment in background (zero stutter/buffering between chunks)
-          backBufferLength: 45,                  // Evict past chunks older than 45s (prevents memory leaks/tab crashes on long lectures)
-          maxBufferLength: 30,                   // 30s forward buffer for rapid startup & low RAM footprint
-          maxMaxBufferLength: 60,                // 60s max buffer cap
-          maxBufferSize: 40 * 1024 * 1024,       // 40MB max buffer allocation in browser memory
-          capLevelToPlayerSize: true,            // Auto-limit quality to player size (saves bandwidth & decoding CPU)
-          progressive: false,                    // MUST be false for AES-128 encrypted HLS to prevent fragParsingError
-          highBufferWatchdogPeriod: 2,           // Buffer health watchdog
+          startFragPrefetch: true,
+          backBufferLength: 45,
+          maxBufferLength: 15,                   // Faster initial startup without over-buffering upfront
+          maxMaxBufferLength: 45,
+          maxBufferSize: 30 * 1024 * 1024,
+          abrEwmaDefaultEstimate: 500_000,       // Conservative startup estimate before first throughput sample
+          capLevelToPlayerSize: true,
+          progressive: false,                    // Required for AES-128 encrypted HLS
+          highBufferWatchdogPeriod: 2,
           manifestLoadingTimeOut: 15000,
           manifestLoadingMaxRetry: 3,
           manifestLoadingRetryDelay: 800,
@@ -549,8 +625,8 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
               if (authToken) {
                 xhr.setRequestHeader("Authorization", `Bearer ${authToken}`);
               }
-            } catch (e) {
-              console.warn("[Video Security] xhrSetup notice:", e);
+            } catch {
+              // Ignore header setup notice without logging tokens
             }
           },
         });
@@ -559,55 +635,77 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
         hls.loadSource(hlsUrl);
         hls.attachMedia(videoRef.current);
 
-        // Guarded Watchdog: Allows reasonable packaging time (15s) without infinite retries
-        const streamWatchdog = setTimeout(() => {
-          if (isDisposed) return;
-          const v = videoRef.current;
-          if (v && (v.paused || v.readyState < 2) && v.currentTime === 0) {
-            console.warn("[Video Player] HLS packaging in progress, standing by...");
+        hls.on(Hls.Events.FRAG_LOADING, () => {
+          if (hlsLoadStartedRef.current) {
+            startupTimerRef.current?.markFirstMediaRequest("hls_fragment");
           }
-        }, 15000);
+        });
 
-        hls.on(Hls.Events.MANIFEST_PARSED, () => {
-          clearTimeout(streamWatchdog);
+        hls.on(Hls.Events.MANIFEST_PARSED, (_evt, data) => {
+          if (isDisposed || !videoRef.current) return;
+          const levels = data?.levels || [];
+          const lowLevel = selectLowestReasonableHlsLevel(levels);
+          startupLevelRef.current = lowLevel;
+
+          if (levels.length > 1 && lowLevel >= 0) {
+            startupQualityModeRef.current = "abr_start_low";
+            cleanupAbrRamp = attachHlsAbrRampUp(hls, videoRef.current, lowLevel);
+          } else {
+            startupQualityModeRef.current = "single_rendition";
+          }
+
           setVideoPlaybackError(false);
-          videoRef.current?.play().catch(() => {
+
+          if (pendingPlayRef.current) {
+            pendingPlayRef.current = false;
+            hlsLoadStartedRef.current = true;
+            hls.startLoad(0);
+            videoRef.current.play().catch(() => {
+              setIsVideoLoading(false);
+            });
+          } else {
+            // Ready for instant Play tap without downloading segments ahead of Play
             setIsVideoLoading(false);
-          });
+          }
         });
 
         hls.on(Hls.Events.ERROR, (_evt, data) => {
+          const statusCode = data?.response?.code;
+          if (statusCode === 401 || statusCode === 403) {
+            invalidateLessonStreamSession(lessonId);
+          }
+
           if (data.fatal) {
-            console.warn("[Video Security] HLS event notice:", data.type, data.details);
-            clearTimeout(streamWatchdog);
+            if (statusCode === 401 || statusCode === 403) {
+              setIsVideoLoading(false);
+              setVideoErrorMessage("Playback authorization expired or denied. Please retry.");
+              setVideoPlaybackError(true);
+              return;
+            }
             if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
               if (mediaRecoveryCountRef.current === 0) {
                 mediaRecoveryCountRef.current++;
-                console.info("[Video Player] Recovering from media error...");
                 hls.recoverMediaError();
               } else if (mediaRecoveryCountRef.current === 1) {
                 mediaRecoveryCountRef.current++;
-                console.info("[Video Player] Swapping audio codec to recover...");
                 hls.swapAudioCodec();
                 hls.recoverMediaError();
               } else {
-                fallbackToDirectStream();
+                fallbackToProtectedDriveStream();
               }
             } else if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
               networkRetries++;
-              if (networkRetries <= 3) {
-                console.info("[Video Security] Retrying stream connection (attempt " + networkRetries + "/3)...");
+              if (networkRetries <= 2) {
                 setTimeout(() => {
-                  if (!isDisposed) hls.startLoad();
+                  if (!isDisposed && hlsLoadStartedRef.current) hls.startLoad();
                 }, 800);
               } else {
-                fallbackToDirectStream();
+                fallbackToProtectedDriveStream();
               }
             } else {
-              fallbackToDirectStream();
+              fallbackToProtectedDriveStream();
             }
           } else if (data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR) {
-            // Non-fatal micro-stall: gently nudge playback if video is stuck
             const v = videoRef.current;
             if (v && !v.paused && v.readyState >= 2) {
               v.currentTime = Math.min(v.duration || 0, v.currentTime + 0.1);
@@ -615,13 +713,19 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
           }
         });
       } else if (videoRef.current.canPlayType("application/vnd.apple.mpegurl")) {
+        // Native Safari HLS: metadata-only preload until Play tap
+        startupQualityModeRef.current = "native_hls";
+        videoRef.current.preload = "metadata";
         videoRef.current.src = hlsUrl;
-        videoRef.current.load();
-        videoRef.current.onerror = () => {
-          fallbackToDirectStream();
-        };
+        videoRef.current.onerror = () => fallbackToProtectedDriveStream();
+        setIsVideoLoading(false);
+        if (pendingPlayRef.current) {
+          pendingPlayRef.current = false;
+          startupTimerRef.current?.markFirstMediaRequest("native_hls");
+          videoRef.current.play().catch(() => setIsVideoLoading(false));
+        }
       } else {
-        fallbackToDirectStream();
+        fallbackToProtectedDriveStream();
       }
     }
 
@@ -629,6 +733,7 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
 
     return () => {
       isDisposed = true;
+      cleanupAbrRamp?.();
       if (hlsInstanceRef.current) {
         try {
           hlsInstanceRef.current.stopLoad();
@@ -646,11 +751,15 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
         } catch {}
       }
     };
-  }, [activeLesson?.id, resolvedVideo.isDirectVideo, useDrivePlayer, authToken]);
-
-  // Enrollment & Progress
-  const [isEnrolled, setIsEnrolled] = useState(false);
-  const [completedLessonIds, setCompletedLessonIds] = useState<string[]>([]);
+  }, [
+    activeLesson?.id,
+    activeLesson?.is_free_preview,
+    resolvedVideo.isDirectVideo,
+    useDrivePlayer,
+    authToken,
+    isEnrolled,
+    playbackRetryNonce,
+  ]);
   
   // Assignment State
   const [selectedAssignment, setSelectedAssignment] = useState<CourseAssignment | null>(null);
@@ -1243,9 +1352,7 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
     if (resolvedVideo.isDirectVideo && videoRef.current) {
       try {
         videoRef.current.currentTime = seconds;
-        videoRef.current.play().catch((err) => {
-          console.warn("Autoplay was prevented by browser policy:", err);
-        });
+        startPlaybackFromUserTap(seconds);
       } catch (err) {
         console.error("Error seeking HTML5 video:", err);
       }
@@ -1463,12 +1570,6 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                       if (typeof window !== "undefined" && window.innerWidth <= 1024) {
                         window.scrollTo({ top: 0, behavior: "smooth" });
                       }
-                      setTimeout(() => {
-                        if (videoRef.current) {
-                          videoRef.current.load();
-                          videoRef.current.play().catch(() => {});
-                        }
-                      }, 100);
                     }}
                     style={{
                       display: "flex",
@@ -1736,27 +1837,49 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                     key={activeLesson?.id || "classroom-video-player"}
                     ref={videoRef}
                     id="classroom-video-player-html5"
-                    autoPlay
                     disablePictureInPicture
                     disableRemotePlayback
                     onContextMenu={(e) => e.preventDefault()}
                     onDragStart={(e) => e.preventDefault()}
                     playsInline
-                    preload="auto"
+                    preload="metadata"
                     onClick={(e) => {
                       e.stopPropagation();
                       togglePlay();
                       resetControlsTimeout();
                     }}
-                    onPlay={() => setIsPlaying(true)}
+                    onPlay={() => {
+                      setIsPlaying(true);
+                      if (!startupTimerRef.current?.isActive()) {
+                        startupTimerRef.current?.markPlayTap();
+                        if (sessionReadyRef.current?.signedToken) {
+                          startupTimerRef.current?.markAuthReady(sessionReadyRef.current.preauthorized);
+                        }
+                      }
+                      if (hlsInstanceRef.current && !hlsLoadStartedRef.current) {
+                        hlsLoadStartedRef.current = true;
+                        hlsInstanceRef.current.startLoad(-1);
+                      }
+                    }}
                     onPlaying={() => {
                       setIsPlaying(true);
                       setIsVideoLoading(false);
+                      startupTimerRef.current?.markFirstFrame(videoRef.current, {
+                        startupQualityMode: startupQualityModeRef.current,
+                        startupLevelIndex: startupLevelRef.current,
+                      });
                     }}
                     onPause={() => setIsPlaying(false)}
-                    onLoadStart={() => setIsVideoLoading(true)}
-                    onWaiting={() => setIsVideoLoading(true)}
-                    onSeeking={() => setIsVideoLoading(true)}
+                    onWaiting={() => {
+                      if (hlsLoadStartedRef.current || isPlaying) {
+                        setIsVideoLoading(true);
+                      }
+                    }}
+                    onSeeking={() => {
+                      if (hlsLoadStartedRef.current) {
+                        setIsVideoLoading(true);
+                      }
+                    }}
                     onSeeked={() => {
                       if (videoRef.current && videoRef.current.readyState >= 3) {
                         setIsVideoLoading(false);
@@ -1959,13 +2082,18 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                   </div>
                   {videoPlaybackError && (
                     <div className="classroomVideoErrorOverlay">
-                      <p style={{ margin: "0 0 10px", fontSize: "14px", fontWeight: 600 }}>Video playback interrupted or format unsupported.</p>
+                      <p style={{ margin: "0 0 10px", fontSize: "14px", fontWeight: 600 }}>{videoErrorMessage}</p>
                       <div style={{ display: "flex", gap: "10px", justifyContent: "center", flexWrap: "wrap" }}>
                         <button
                           type="button"
                           onClick={async () => {
                             setVideoPlaybackError(false);
                             setIsVideoLoading(true);
+                            pendingPlayRef.current = true;
+                            startupTimerRef.current?.markPlayTap();
+                            if (activeLesson?.id) {
+                              invalidateLessonStreamSession(activeLesson.id);
+                            }
                             try {
                               const supabase = createClient();
                               const { data: { session } } = await supabase.auth.getSession();
@@ -1973,15 +2101,12 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                                 setAuthToken(session.access_token);
                               }
                             } catch {}
-                            if (videoRef.current) {
-                              videoRef.current.load();
-                              videoRef.current.play().catch(() => {});
-                            }
+                            setPlaybackRetryNonce((n) => n + 1);
                           }}
                           className="retryVideoBtn"
                         >
                           <RefreshCw size={14} style={{ display: "inline-block", marginRight: "6px" }} />
-                          Reload Video
+                          Retry Playback
                         </button>
                       </div>
                     </div>
@@ -2817,12 +2942,6 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                                   if (typeof window !== "undefined" && window.innerWidth <= 1024) {
                                     window.scrollTo({ top: 0, behavior: "smooth" });
                                   }
-                                  setTimeout(() => {
-                                    if (videoRef.current) {
-                                      videoRef.current.load();
-                                      videoRef.current.play().catch(() => {});
-                                    }
-                                  }, 100);
                                 }}
                                 style={{
                                   display: "flex",
