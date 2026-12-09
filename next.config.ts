@@ -83,16 +83,8 @@ const nextConfig: NextConfig = {
         destination: `${ragServer}/api/lessons/:path*`,
       });
       rewritesList.push({
-        source: '/api/rag/:path*',
-        destination: `${ragServer}/api/:path*`,
-      });
-      rewritesList.push({
         source: '/api/stream/:path*',
         destination: `${ragServer}/api/stream/:path*`,
-      });
-      rewritesList.push({
-        source: '/api/assignments/:path*',
-        destination: `${ragServer}/api/assignments/:path*`,
       });
       rewritesList.push({
         source: '/api/live/:path*',

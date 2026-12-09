@@ -51,13 +51,8 @@ import {
   enrollInCourse, 
   getCompletedLessonIdsAsync, 
   toggleLessonCompletion,
-  getAssignmentSubmissionAsync,
-  submitAssignment,
 } from "@/lib/courses/coursesService";
-import { Course, CourseLesson, CourseAssignment } from "@/types/courses";
-import { LectureChatbot } from "@/components/LectureChatbot";
-import StudentAssignmentWorkspace from "@/components/StudentAssignmentWorkspace";
-import { parseTimestampToSeconds } from "@/utils/ragHelpers";
+import { Course, CourseLesson } from "@/types/courses";
 import {
   getVideoTypeAndEmbedUrl,
   getBackendBaseUrl,
@@ -73,7 +68,14 @@ import {
 import Hls from "hls.js";
 import "@/styles/ClassroomTabs.css";
 
-type TabType = "overview" | "assignments" | "mcqs" | "resources" | "syllabus" | "rag" | "discussions" | "certificate";
+type TabType = "overview" | "resources" | "syllabus" | "discussions" | "certificate";
+
+function parseTimestampToSeconds(ts: string): number {
+  const parts = String(ts || "").replace(/[\[\]]/g, "").trim().split(":").map(Number);
+  if (parts.length === 3) return (parts[0] || 0) * 3600 + (parts[1] || 0) * 60 + (parts[2] || 0);
+  if (parts.length === 2) return (parts[0] || 0) * 60 + (parts[1] || 0);
+  return Number(parts[0]) || 0;
+}
 
 export default function CourseClassroomClient({ courseId }: { courseId: string }) {
   const router = useRouter();
@@ -165,7 +167,7 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
 
   const [course, setCourse] = useState<Course | null>(null);
   const [activeLesson, setActiveLesson] = useState<CourseLesson | null>(null);
-  const [activeTab, setActiveTab] = useState<TabType>("assignments");
+  const [activeTab, setActiveTab] = useState<TabType>("overview");
 
   // On mobile/tablet (<= 1024px), right sidebar is hidden so default to syllabus tab under video
   useEffect(() => {
@@ -173,7 +175,6 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
       setActiveTab("syllabus");
     }
   }, []);
-  const [sidebarTab, setSidebarTab] = useState<"curriculum" | "rag">("curriculum");
   const videoRef = useRef<HTMLVideoElement>(null);
   const videoContainerRef = useRef<HTMLDivElement>(null);
   const [videoPlaybackError, setVideoPlaybackError] = useState(false);
@@ -761,30 +762,6 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
     playbackRetryNonce,
   ]);
   
-  // Assignment State
-  const [selectedAssignment, setSelectedAssignment] = useState<CourseAssignment | null>(null);
-  const [liveAssignment, setLiveAssignment] = useState<any>(null);
-  const [approachNotes, setApproachNotes] = useState("");
-  const [copiedStarter, setCopiedStarter] = useState(false);
-  const [copiedSnippet, setCopiedSnippet] = useState(false);
-  const [evaluatingAssignment, setEvaluatingAssignment] = useState(false);
-  const [submissionCode, setSubmissionCode] = useState("");
-  const [githubUrl, setGithubUrl] = useState("");
-  const [liveUrl, setLiveUrl] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-  const [assignmentFeedback, setAssignmentFeedback] = useState<any>(null);
-
-  // MCQ State
-  const [activeQuizQuestionIdx, setActiveQuizQuestionIdx] = useState(0);
-  const [selectedAnswers, setSelectedAnswers] = useState<Record<number, number>>({});
-  const [quizSubmitted, setQuizSubmitted] = useState(false);
-  const [quizScore, setQuizScore] = useState(0);
-  const [mcqQuizQuestions, setMcqQuizQuestions] = useState<any[]>([]);
-  const [mcqLoading, setMcqLoading] = useState(false);
-  const [mcqSelectedAnswers, setMcqSelectedAnswers] = useState<Record<string, number>>({});
-  const [mcqVerificationResult, setMcqVerificationResult] = useState<any>(null);
-  const [mcqVerifying, setMcqVerifying] = useState(false);
-
   const [activeTimestampBanner, setActiveTimestampBanner] = useState<string | null>(null);
 
   // Auth modal
@@ -801,7 +778,6 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
           setCourse(loaded);
           setActiveLesson((prev) => prev || loaded.modules[0]?.lessons[0] || null);
           setUseDrivePlayer(false);
-          setSelectedAssignment((prev) => prev || (loaded.assignments.length > 0 ? loaded.assignments[0] : null));
         }
       } catch (err) {
         console.error("Error loading course from Supabase:", err);
@@ -824,132 +800,6 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
     }
     return () => { isMounted = false; };
   }, [course, currentUser?.id]);
-
-  // Load Dynamic Live AI Assignment for the current lesson
-  useEffect(() => {
-    let isMounted = true;
-    if (!activeLesson?.id) return;
-    const currentLessonId = activeLesson.id;
-
-    async function loadLessonAssignment() {
-      // 1. Immediately match assignment from course data if already present
-      const match = course?.assignments?.find((a: any) => a.lessonId === currentLessonId || a.id === `assign_${currentLessonId}`);
-      if (match && isMounted) {
-        setLiveAssignment(match);
-        setSelectedAssignment(match);
-      }
-      // 2. Query live from backend API rewrite
-      try {
-        const res = await fetch(`/api/lessons/${currentLessonId}/assignment`);
-        if (res.ok) {
-          const data = await res.json();
-          if (data && data.assignment && isMounted) {
-            setLiveAssignment(data.assignment);
-            setSelectedAssignment(data.assignment);
-            return;
-          }
-        }
-      } catch (err) {
-        console.warn("Could not fetch lesson assignment from backend, falling back to course assignment:", err);
-      }
-      if (isMounted) {
-        const fallback = match || selectedAssignment || (course?.assignments && course.assignments.length > 0 ? course.assignments[0] : null);
-        if (fallback) {
-          setLiveAssignment(fallback);
-          setSelectedAssignment(fallback);
-        }
-      }
-    }
-
-    loadLessonAssignment();
-    return () => { isMounted = false; };
-  }, [activeLesson?.id, course]);
-
-  // Load Dynamic Live MCQs for the current lesson (Zero Answer Leakage)
-  const loadLessonMCQs = async () => {
-    if (!activeLesson) return;
-    if (!isEnrolled && !activeLesson.is_free_preview) {
-      setMcqQuizQuestions([]);
-      setMcqLoading(false);
-      return;
-    }
-    setMcqLoading(true);
-    setMcqVerificationResult(null);
-    setMcqSelectedAnswers({});
-    setActiveQuizQuestionIdx(0);
-    setQuizSubmitted(false);
-    setQuizScore(0);
-
-    try {
-      const authQuery = authToken ? `&token=${encodeURIComponent(authToken)}` : "";
-      const res = await fetch(`/api/lessons/${activeLesson.id}/mcqs/quiz?count=5${authQuery}`, {
-        headers: {
-          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {})
-        }
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data && data.questions && data.questions.length > 0) {
-          setMcqQuizQuestions(data.questions);
-          setMcqLoading(false);
-          return;
-        }
-      }
-    } catch (err) {
-      console.warn("Could not load backend MCQs, falling back to course quiz:", err);
-    }
-
-    // Match the specific quiz for this active lesson from course.quizzes (Supabase cache)
-    const matchingQuiz = course?.quizzes?.find(
-      (q: any) =>
-        q.id === `quiz_${activeLesson.id}` ||
-        q.moduleId === activeLesson.id ||
-        (q.description && (q.description.includes(activeLesson.id) || q.description.includes(activeLesson.title))) ||
-        (q.title && q.title.toLowerCase().includes(activeLesson.title?.toLowerCase()))
-    );
-
-    if (matchingQuiz && matchingQuiz.questions && matchingQuiz.questions.length > 0) {
-      const fallbackQuestions = matchingQuiz.questions.map((q: any, idx: number) => ({
-        id: q.id || `mcq_cached_${idx}`,
-        question: q.question,
-        options: q.options,
-        difficulty: q.difficulty || "Intermediate",
-        topic_tag: activeLesson.title || "Lecture Concepts",
-        _fallbackCorrectIndex: q.correctAnswerIndex ?? (q.correct_answer ? ["A", "B", "C", "D"].indexOf(q.correct_answer) : undefined),
-        _fallbackExplanation: q.explanation,
-        _fallbackTimestamp: q.timestampRef || q.timestamp_hint,
-      }));
-      setMcqQuizQuestions(fallbackQuestions);
-    } else {
-      setMcqQuizQuestions([]);
-    }
-    setMcqLoading(false);
-  };
-
-  useEffect(() => {
-    loadLessonMCQs();
-  }, [activeLesson?.id, course]);
-
-  // Check saved assignment submission
-  useEffect(() => {
-    let isMounted = true;
-    const targetId = liveAssignment?.id || selectedAssignment?.id;
-    if (targetId) {
-      getAssignmentSubmissionAsync(targetId, currentUser?.id).then((saved) => {
-        if (!isMounted) return;
-        if (saved) {
-          setAssignmentFeedback(saved);
-          setGithubUrl(saved.githubUrl || "");
-          setLiveUrl(saved.liveUrl || "");
-          setSubmissionCode(saved.submissionText || "");
-          setApproachNotes(saved.approachNotes || "");
-        } else {
-          setAssignmentFeedback(null);
-        }
-      });
-    }
-    return () => { isMounted = false; };
-  }, [liveAssignment?.id, selectedAssignment?.id, currentUser?.id]);
 
   // Automatically trigger AuthModal if visitor is not logged in
   useEffect(() => {
@@ -1211,7 +1061,7 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
               margin: "0 auto 26px"
             }}
           >
-            Synchronizing interactive video lectures, syllabus materials, and AI doubt assistant...
+            Synchronizing encrypted video lectures, syllabus materials, and live classes...
           </p>
 
           {/* High-Contrast Feature Badges */}
@@ -1238,7 +1088,7 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                 gap: "5px"
               }}
             >
-              <BrainCircuit size={13} color="#2563eb" /> 768-dim Vector RAG
+              <ShieldCheck size={13} color="#2563eb" /> Encrypted HLS Stream
             </span>
             <span
               style={{
@@ -1388,154 +1238,6 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
     }
   };
 
-  // High-Security Dual-AI Rubric Assignment Evaluation
-  const handleAssignmentSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const targetAssignment = liveAssignment || selectedAssignment;
-    if (!targetAssignment || !course) return;
-    if (!currentUser) {
-      setAuthMode("login");
-      setAuthOpen(true);
-      return;
-    }
-
-    if (!submissionCode.trim() && !githubUrl.trim()) {
-      showToast("Please provide your code solution or repository URL before submitting.", "warning");
-      return;
-    }
-
-    setEvaluatingAssignment(true);
-    setSubmitting(true);
-
-    try {
-      let aiResult: any = null;
-      // 1. Submit to Live Cloud Run AI Rubric Grading Engine
-      try {
-        const response = await fetch(`/api/assignments/${targetAssignment.id}/submit`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            student_id: currentUser.id,
-            student_code: submissionCode,
-            approach_notes: approachNotes,
-            github_url: githubUrl,
-            deployed_url: liveUrl,
-          }),
-        });
-
-        if (response.ok) {
-          const resData = await response.json();
-          if (resData && resData.submission) {
-            aiResult = resData.submission;
-          }
-        }
-      } catch (backendErr) {
-        console.warn("Backend AI grading unreachable, using client rubric fallback:", backendErr);
-      }
-
-      // 2. Persist in Supabase Course Store
-      const saved = await submitAssignment(
-        targetAssignment.id,
-        course.id,
-        {
-          submissionText: submissionCode,
-          githubUrl,
-          liveUrl,
-          approachNotes,
-          score: aiResult?.score ?? (assignmentFeedback?.score ?? 88),
-          feedback: aiResult?.actionable_advice || "Solution evaluated. Excellent architectural breakdown.",
-          aiFeedback: aiResult,
-        },
-        currentUser.id
-      );
-
-      const combinedFeedback = aiResult ? { ...saved, ...aiResult } : saved;
-      setAssignmentFeedback(combinedFeedback);
-      showToast("Assignment submitted and evaluated by AI Mentor!", "success");
-    } catch (err) {
-      console.error("Assignment submission error:", err);
-      showToast("Submission failed. Please check network and try again.", "error");
-    } finally {
-      setEvaluatingAssignment(false);
-      setSubmitting(false);
-    }
-  };
-
-  const activeQuiz = course.quizzes?.[0];
-
-  // Dynamic MCQ Option Selection (Zero Leakage)
-  const handleSelectMcqAnswer = (questionId: string, optionIdx: number) => {
-    if (quizSubmitted) return;
-    setMcqSelectedAnswers((prev) => ({
-      ...prev,
-      [questionId]: optionIdx,
-    }));
-  };
-
-  // Verify Quiz Answers with Server
-  const handleVerifyQuiz = async () => {
-    if (mcqQuizQuestions.length === 0) return;
-    setMcqVerifying(true);
-
-    try {
-      const authQuery = authToken ? `?token=${encodeURIComponent(authToken)}` : "";
-      const response = await fetch(`/api/lessons/${activeLesson?.id || "default"}/mcqs/verify${authQuery}`, {
-        method: "POST",
-        headers: { 
-          "Content-Type": "application/json",
-          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {})
-        },
-        body: JSON.stringify({
-          student_id: currentUser?.id || "student_user",
-          answers: mcqSelectedAnswers,
-        }),
-      });
-
-      if (response.ok) {
-        const verifyData = await response.json();
-        setMcqVerificationResult(verifyData);
-        setQuizSubmitted(true);
-        setQuizScore(verifyData.correct);
-        showToast(`Quiz completed! You scored ${verifyData.correct}/${verifyData.total} (${verifyData.percentage}%)`, "success");
-        setMcqVerifying(false);
-        return;
-      }
-    } catch (err) {
-      console.warn("Backend verify failed, using client fallback check:", err);
-    }
-
-    // Client fallback verification
-    let correctCount = 0;
-    const results = mcqQuizQuestions.map((q) => {
-      const selected = mcqSelectedAnswers[q.id];
-      const correctIdx = q._fallbackCorrectIndex ?? 0;
-      const isCorrect = selected === correctIdx;
-      if (isCorrect) correctCount += 1;
-      return {
-        id: q.id,
-        question: q.question,
-        selected,
-        correct_answer: correctIdx,
-        is_correct: isCorrect,
-        explanation: q._fallbackExplanation || "Review the lecture video to explore this concept.",
-        timestamp_ref: q._fallbackTimestamp || "02:00",
-      };
-    });
-
-    const fallbackResult = {
-      total: mcqQuizQuestions.length,
-      correct: correctCount,
-      percentage: Math.round((correctCount / (mcqQuizQuestions.length || 1)) * 100),
-      status: correctCount >= Math.ceil(mcqQuizQuestions.length * 0.7) ? "Passed" : "Needs Review",
-      results,
-    };
-    setMcqVerificationResult(fallbackResult);
-    setQuizSubmitted(true);
-    setQuizScore(correctCount);
-    showToast(`Quiz completed! You scored ${correctCount}/${mcqQuizQuestions.length}`, "success");
-    setMcqVerifying(false);
-  };
-
   const renderCurriculumList = () => {
     if (!course) return null;
     return (
@@ -1628,25 +1330,6 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
       </div>
     );
   };
-
-  const renderAiTutor = (height = "600px") => (
-    <div style={{ 
-      height, 
-      minHeight: height === "100%" ? "0" : "500px", 
-      flex: height === "100%" ? 1 : undefined,
-      display: "flex",
-      flexDirection: "column",
-      overflow: "hidden" 
-    }}>
-      <LectureChatbot
-        key={activeLesson?.id || "lecture-ai-tutor"}
-        lessonId={activeLesson?.id || "lesson_70635d10"}
-        sessionId="student_session_1"
-        lessonTitle={activeLesson?.title || course?.title}
-        onSeekVideo={handleTimestampJump}
-      />
-    </div>
-  );
 
   return (
     <div style={{ minHeight: "100vh", display: "flex", flexDirection: "column", background: "#f4f8fc", color: "#0f172a", fontFamily: "var(--font-sans, 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif)" }}>
@@ -2199,9 +1882,6 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
             <div className="classroomTabsCapsule" role="tablist">
               {[
                 { id: "syllabus", label: "Syllabus", icon: ListVideo, mobileOnly: true },
-                { id: "assignments", label: "Assignment", icon: FileCheck2 },
-                { id: "mcqs", label: "MCQs Practice", icon: Award },
-                { id: "rag", label: "AI Mentor (RAG)", icon: Sparkles },
                 { id: "overview", label: "Overview", icon: BrainCircuit },
                 { id: "resources", label: "Resources", icon: FolderDown },
               ].map((tab) => {
@@ -2269,375 +1949,6 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                   </div>
                 </div>
               </div>
-            )}
-
-            {/* 2. Enterprise Dark-Mode Assignments & AI Auto-Grader Workspace */}
-            {activeTab === "assignments" && (
-              !isEnrolled ? (
-                <div className="classroomToolLockedBanner">
-                  <div className="classroomToolLockedIconWrapper" style={{ background: "rgba(59, 130, 246, 0.1)", border: "1px solid rgba(59, 130, 246, 0.2)" }}>
-                    <Code2 size={28} color="#2563eb" />
-                  </div>
-                  <h3 className="classroomToolLockedHeading">Hands-on Assignments Locked</h3>
-                  <p className="classroomToolLockedDesc">
-                    Interactive coding labs, auto-evaluator scoring, and goal test suites are reserved for enrolled students in <strong>{course.title}</strong>.
-                  </p>
-                  <button onClick={handleEnroll} className="classroomToolLockedBtn">
-                    <GraduationCap size={18} />
-                    Enroll in Course to Access
-                  </button>
-                </div>
-              ) : (
-                <StudentAssignmentWorkspace
-                  lessonId={activeLesson?.id || "default_lesson"}
-                  courseId={course.id}
-                  studentId={currentUser?.id || "student_user"}
-                  studentName={currentUser?.user_metadata?.full_name || currentUser?.email?.split("@")[0] || "Student"}
-                  studentEmail={currentUser?.email || "student@climbup.dev"}
-                  initialAssignment={liveAssignment || selectedAssignment || (course?.assignments ? (course.assignments.find((a: any) => a.lessonId === activeLesson?.id) || course.assignments[0]) : null)}
-                  onSeekVideo={handleTimestampJump}
-                  onSwitchTab={(tab) => setActiveTab(tab as TabType)}
-                />
-              )
-            )}
-
-            {/* 3. Server-Verified MCQs Practice Tab (Zero-Leakage Security) */}
-            {activeTab === "mcqs" && (
-              !isEnrolled ? (
-                <div className="classroomToolLockedBanner">
-                  <div className="classroomToolLockedIconWrapper" style={{ background: "rgba(147, 51, 234, 0.1)", border: "1px solid rgba(147, 51, 234, 0.2)" }}>
-                    <Award size={28} color="#9333ea" />
-                  </div>
-                  <h3 className="classroomToolLockedHeading">MCQ Quiz Arena Locked</h3>
-                  <p className="classroomToolLockedDesc">
-                    Interactive chapter quizzes, difficulty assessments, and cheat-proof scorecards are reserved for enrolled students in <strong>{course.title}</strong>.
-                  </p>
-                  <button onClick={handleEnroll} className="classroomToolLockedBtn" style={{ background: "linear-gradient(135deg, #9333ea, #7e22ce)", boxShadow: "0 4px 14px rgba(147, 51, 234, 0.35)" }}>
-                    <GraduationCap size={18} />
-                    Enroll to Practice MCQs
-                  </button>
-                </div>
-              ) : (
-              <div className="mcqWorkspaceCard">
-                {mcqLoading ? (
-                  <div style={{ textAlign: "center", padding: "48px 20px" }}>
-                    <RefreshCw size={28} color="#2563eb" className="animate-spin" style={{ margin: "0 auto 16px", display: "block" }} />
-                    <h4 style={{ color: "#0f172a", margin: "0 0 6px", fontSize: "16px", fontWeight: 800 }}>Generating Randomized Practice Arena...</h4>
-                    <p style={{ color: "#475569", fontSize: "13.5px", margin: 0 }}>
-                      Retrieving cheat-proof questions synthesized directly from lecture audio and video.
-                    </p>
-                  </div>
-                ) : mcqQuizQuestions.length > 0 ? (
-                  <div>
-                    {/* Top Hero Bar */}
-                    <div className="mcqHeroBar">
-                      <div>
-                        <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "6px" }}>
-                          <span style={{ fontSize: "11px", fontWeight: 800, textTransform: "uppercase", letterSpacing: "0.08em", color: "#2563eb", background: "rgba(37, 99, 235, 0.12)", border: "1px solid rgba(37, 99, 235, 0.3)", padding: "3px 10px", borderRadius: "999px" }}>
-                            Dynamic MCQ Quiz
-                          </span>
-                          <span style={{ fontSize: "11px", color: "#94a3b8", display: "inline-flex", alignItems: "center", gap: "4px" }}>
-                            <ShieldCheck size={12} color="#2563eb" /> Zero Leakage Verified
-                          </span>
-                        </div>
-                        <h3 style={{ fontSize: "20px", fontWeight: 800, color: "#0f172a", margin: 0 }}>
-                          Lecture Mastery Assessment
-                        </h3>
-                      </div>
-
-                      <div className="mcqPillsGroup">
-                        <button
-                          type="button"
-                          onClick={loadLessonMCQs}
-                          title="Generate fresh randomized questions"
-                          style={{
-                            background: "#f1f5f9",
-                            border: "1px solid #cbd5e1",
-                            color: "#1e293b",
-                            padding: "6px 14px",
-                            borderRadius: "999px",
-                            fontSize: "12px",
-                            fontWeight: 700,
-                            cursor: "pointer",
-                            display: "flex",
-                            alignItems: "center",
-                            gap: "5px",
-                          }}
-                        >
-                          <RefreshCw size={12} /> New Set
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Stepper Dots */}
-                    <div className="mcqStepperDots">
-                      {mcqQuizQuestions.map((q, i) => {
-                        const isAnswered = mcqSelectedAnswers[q.id] !== undefined;
-                        const isActive = activeQuizQuestionIdx === i;
-                        const resItem = mcqVerificationResult?.results?.[i];
-                        let statusClass = "";
-                        if (quizSubmitted && resItem) {
-                          statusClass = resItem.is_correct ? "correct" : "wrong";
-                        } else if (isActive) {
-                          statusClass = "active";
-                        } else if (isAnswered) {
-                          statusClass = "answered";
-                        }
-
-                        return (
-                          <button
-                            key={q.id || i}
-                            type="button"
-                            onClick={() => setActiveQuizQuestionIdx(i)}
-                            className={`mcqStepDot ${isActive ? "active" : ""} ${statusClass}`}
-                          >
-                            {i + 1}
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    {/* Active Question Box */}
-                    {mcqQuizQuestions[activeQuizQuestionIdx] && (() => {
-                      const q = mcqQuizQuestions[activeQuizQuestionIdx];
-                      const selectedOpt = mcqSelectedAnswers[q.id];
-                      const resItem = mcqVerificationResult?.results?.[activeQuizQuestionIdx];
-
-                      return (
-                        <div>
-                          <div className="mcqQuestionPromptCard">
-                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "12px", flexWrap: "wrap", gap: "8px" }}>
-                              <span style={{ fontSize: "12.5px", color: "#2563eb", fontWeight: 800, textTransform: "uppercase", letterSpacing: "0.06em" }}>
-                                Question {activeQuizQuestionIdx + 1} of {mcqQuizQuestions.length}
-                              </span>
-                              {q.topic_tag && (
-                                <span style={{ fontSize: "11.5px", color: "#94a3b8", background: "rgba(255, 255, 255, 0.06)", padding: "3px 10px", borderRadius: "6px" }}>
-                                  Topic: {q.topic_tag}
-                                </span>
-                              )}
-                            </div>
-                            <h4 style={{ fontSize: "17.5px", fontWeight: 700, color: "#0f172a", margin: 0, lineHeight: "1.55" }}>
-                              {q.question}
-                            </h4>
-                          </div>
-
-                          {/* Options Grid */}
-                          <div className="mcqOptionsContainer">
-                            {q.options.map((opt: string, optIdx: number) => {
-                              const isSelected = selectedOpt === optIdx;
-                              let stateClass = "";
-
-                              if (quizSubmitted && resItem) {
-                                if (optIdx === resItem.correct_answer) {
-                                  stateClass = "correct";
-                                } else if (isSelected && !resItem.is_correct) {
-                                  stateClass = "wrong";
-                                }
-                              } else if (isSelected) {
-                                stateClass = "selected";
-                              }
-
-                              return (
-                                <div
-                                  key={optIdx}
-                                  onClick={() => handleSelectMcqAnswer(q.id, optIdx)}
-                                  className={`mcqOptionCard ${stateClass} ${quizSubmitted ? "locked" : ""}`}
-                                >
-                                  <span className="mcqOptionLetter">
-                                    {String.fromCharCode(65 + optIdx)}
-                                  </span>
-                                  <span style={{ fontSize: "14.5px", color: "#0f172a", lineHeight: "1.5" }}>
-                                    {opt}
-                                  </span>
-                                </div>
-                              );
-                            })}
-                          </div>
-
-                          {/* Explanation Card if submitted */}
-                          {quizSubmitted && resItem && (
-                            <div style={{
-                              background: "#f0fdf4",
-                              border: "1px solid #86efac",
-                              borderRadius: "14px",
-                              padding: "20px 24px",
-                              marginBottom: "24px",
-                            }}>
-                              <div style={{ color: "#15803d", fontWeight: 800, fontSize: "14px", marginBottom: "8px", display: "flex", alignItems: "center", gap: "7px" }}>
-                                <CheckCircle2 size={16} color="#15803d" /> Pedagogical Rationale & Video Reference:
-                              </div>
-                              <p style={{ margin: "0 0 12px", fontSize: "14px", color: "#1f2937", lineHeight: "1.65" }}>
-                                {resItem.explanation}
-                              </p>
-                              {resItem.timestamp_ref && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleTimestampJump(resItem.timestamp_ref, 60)}
-                                  className="videoRevisitPill"
-                                  style={{
-                                    background: "#ffffff",
-                                    border: "1px solid #86efac",
-                                    color: "#15803d",
-                                    fontWeight: 700,
-                                  }}
-                                >
-                                  <Play size={12} fill="#15803d" /> Jump to Video Explanation at [{resItem.timestamp_ref}] →
-                                </button>
-                              )}
-                            </div>
-                          )}
-
-                          {/* Controls Row */}
-                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "14px", marginTop: "10px" }}>
-                            {/* Previous Question Button */}
-                            <button
-                              type="button"
-                              disabled={activeQuizQuestionIdx === 0}
-                              onClick={() => setActiveQuizQuestionIdx((prev) => Math.max(0, prev - 1))}
-                              style={{
-                                background: "#f1f5f9",
-                                border: "1.5px solid #cbd5e1",
-                                color: activeQuizQuestionIdx === 0 ? "#94a3b8" : "#1e293b",
-                                borderRadius: "10px",
-                                padding: "11px 22px",
-                                cursor: activeQuizQuestionIdx === 0 ? "not-allowed" : "pointer",
-                                opacity: activeQuizQuestionIdx === 0 ? 0.45 : 1,
-                                fontWeight: 700,
-                                fontSize: "14px",
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: "7px",
-                                transition: "all 0.15s ease",
-                              }}
-                            >
-                              <ChevronLeft size={16} /> Previous Question
-                            </button>
-
-                            {/* Contextual Action: Next Question if not on last question; otherwise Submit (or Retake if submitted) */}
-                            <div>
-                              {activeQuizQuestionIdx < mcqQuizQuestions.length - 1 ? (
-                                <button
-                                  type="button"
-                                  onClick={() => setActiveQuizQuestionIdx((prev) => Math.min(mcqQuizQuestions.length - 1, prev + 1))}
-                                  style={{
-                                    background: "#2563eb",
-                                    border: "none",
-                                    color: "#ffffff",
-                                    borderRadius: "10px",
-                                    padding: "11px 24px",
-                                    cursor: "pointer",
-                                    fontWeight: 800,
-                                    fontSize: "14px",
-                                    display: "inline-flex",
-                                    alignItems: "center",
-                                    gap: "8px",
-                                    boxShadow: "0 4px 14px rgba(37, 99, 235, 0.3)",
-                                    transition: "all 0.15s ease",
-                                  }}
-                                >
-                                  Next Question <ChevronRight size={17} />
-                                </button>
-                              ) : !quizSubmitted ? (
-                                <button
-                                  type="button"
-                                  onClick={handleVerifyQuiz}
-                                  disabled={mcqVerifying || Object.keys(mcqSelectedAnswers).length === 0}
-                                  style={{
-                                    background: "linear-gradient(135deg, #10b981, #059669)",
-                                    border: "none",
-                                    borderRadius: "10px",
-                                    color: "#ffffff",
-                                    fontWeight: 800,
-                                    fontSize: "14px",
-                                    padding: "11px 26px",
-                                    cursor: mcqVerifying || Object.keys(mcqSelectedAnswers).length === 0 ? "not-allowed" : "pointer",
-                                    opacity: mcqVerifying || Object.keys(mcqSelectedAnswers).length === 0 ? 0.6 : 1,
-                                    boxShadow: "0 4px 16px rgba(16, 185, 129, 0.3)",
-                                    display: "inline-flex",
-                                    alignItems: "center",
-                                    gap: "8px",
-                                    transition: "all 0.2s ease",
-                                  }}
-                                >
-                                  {mcqVerifying ? <RefreshCw size={15} className="animate-spin" /> : <ShieldCheck size={16} />}
-                                  {mcqVerifying ? "Verifying with AI..." : `Submit Quiz (${Object.keys(mcqSelectedAnswers).length}/${mcqQuizQuestions.length} answered)`}
-                                </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={loadLessonMCQs}
-                                  style={{
-                                    background: "linear-gradient(135deg, #2563eb, #1d4ed8)",
-                                    border: "none",
-                                    borderRadius: "10px",
-                                    color: "#ffffff",
-                                    fontWeight: 800,
-                                    fontSize: "14px",
-                                    padding: "11px 22px",
-                                    cursor: "pointer",
-                                    display: "inline-flex",
-                                    alignItems: "center",
-                                    gap: "8px",
-                                    boxShadow: "0 4px 14px rgba(37, 99, 235, 0.25)",
-                                  }}
-                                >
-                                  <RefreshCw size={15} /> Retake Randomized Quiz
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })()}
-
-                    {/* Celebration Results Screen at Bottom if submitted */}
-                    {quizSubmitted && mcqVerificationResult && (
-                      <div className="mcqResultsScreen" style={{ marginTop: "32px", borderTop: "1px solid rgba(255, 255, 255, 0.1)", paddingTop: "28px" }}>
-                        <div className="scoreGaugeCircle">
-                          <div>
-                            <div className="scoreGaugeValue">{mcqVerificationResult.correct}/{mcqVerificationResult.total}</div>
-                            <div className="scoreGaugeSub">{mcqVerificationResult.percentage}% Correct</div>
-                          </div>
-                        </div>
-
-                        <h4 style={{ fontSize: "20px", fontWeight: 800, color: "#0f172a", margin: "0 0 8px" }}>
-                          {mcqVerificationResult.percentage >= 80 ? "Outstanding Mastery Achieved! 🎉" : mcqVerificationResult.percentage >= 60 ? "Solid Effort! Review Timestamps Below" : "Keep Learning! Revisit Lecture Segments"}
-                        </h4>
-                        <p style={{ color: "#475569", fontSize: "14px", margin: "0 auto 24px", maxWidth: "480px" }}>
-                          Your quiz was verified securely by the Cloud Run server. You can review each question and jump directly to relevant video timestamps above.
-                        </p>
-
-                        <button
-                          type="button"
-                          onClick={loadLessonMCQs}
-                          style={{
-                            background: "linear-gradient(135deg, #2563eb, #1d4ed8)",
-                            border: "none",
-                            borderRadius: "10px",
-                            color: "#ffffff",
-                            fontWeight: 800,
-                            fontSize: "14px",
-                            padding: "12px 28px",
-                            cursor: "pointer",
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: "8px",
-                            boxShadow: "0 4px 14px rgba(37, 99, 235, 0.25)",
-                            margin: "0 auto",
-                          }}
-                        >
-                          <RefreshCw size={15} /> Retake Randomized Quiz
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div style={{ color: "#475569", padding: "36px", textAlign: "center", background: "#f8fafc", borderRadius: "14px", border: "1px dashed #cbd5e1" }}>
-                    No quiz questions generated for this lesson yet.
-                  </div>
-                )}
-              </div>
-              )
             )}
 
             {activeTab === "resources" && (
@@ -3059,36 +2370,6 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                 </div>
               </div>
             )}
-
-            {/* 8. AI Doubt Assistant & RAG Mentor Tab (Unified View) */}
-            {activeTab === "rag" && (
-              !isEnrolled ? (
-                <div className="classroomToolLockedBanner">
-                  <div className="classroomToolLockedIconWrapper" style={{ background: "rgba(234, 88, 12, 0.1)", border: "1px solid rgba(234, 88, 12, 0.2)" }}>
-                    <Sparkles size={28} color="#ea580c" />
-                  </div>
-                  <h3 className="classroomToolLockedHeading">AI Doubt Mentor Locked</h3>
-                  <p className="classroomToolLockedDesc">
-                    Interactive timestamped doubt clearance, code debugging explanations, and personalized mentor advice are exclusive to enrolled learners in <strong>{course.title}</strong>.
-                  </p>
-                  <button onClick={handleEnroll} className="classroomToolLockedBtn" style={{ background: "linear-gradient(135deg, #ea580c, #c2410c)", boxShadow: "0 4px 14px rgba(234, 88, 12, 0.35)" }}>
-                    <GraduationCap size={18} />
-                    Enroll to Ask AI Mentor
-                  </button>
-                </div>
-              ) : (
-                <div className="tabContentFadeIn" style={{
-                  background: "#ffffff",
-                  border: "1px solid #bfdbfe",
-                  borderRadius: "20px",
-                  overflow: "hidden",
-                  boxShadow: "0 10px 30px rgba(15, 23, 42, 0.06)",
-                  height: "680px",
-                }}>
-                  {renderAiTutor("680px")}
-                </div>
-              )
-            )}
           </div>
         </div>
 
@@ -3117,28 +2398,6 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                 </span>
               </div>
             </div>
-
-            <button
-              type="button"
-              onClick={() => setActiveTab("rag")}
-              title="Open AI Mentor Doubt Solver below video"
-              style={{
-                background: "#eff6ff",
-                border: "1px solid #bfdbfe",
-                borderRadius: "8px",
-                color: "#1d4ed8",
-                fontSize: "11.5px",
-                fontWeight: 700,
-                padding: "5px 11px",
-                cursor: "pointer",
-                display: "flex",
-                alignItems: "center",
-                gap: "5px",
-                transition: "all 0.15s ease",
-              }}
-            >
-              <Sparkles size={12} /> Ask AI
-            </button>
           </div>
 
           {/* Dedicated Course Curriculum Playlist */}
