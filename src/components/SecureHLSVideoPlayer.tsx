@@ -11,6 +11,9 @@ import {
   selectLowestReasonableHlsLevel,
   attachHlsAbrRampUp,
   createStartupTimer,
+  resolveLessonHlsUrl,
+  createAdaptiveHlsConfig,
+  nudgeBufferedGapOnly,
   type VideoStartupTimer,
 } from '@/utils/videoHelpers';
 
@@ -142,7 +145,12 @@ export function SecureHLSVideoPlayer({
       }
 
       const tokenParam = `?st=${encodeURIComponent(sessionRes.signedToken)}`;
-      const hlsUrl = `/api/lessons/${lessonId}/hls/master.m3u8${tokenParam}`;
+      const { directUrl: hlsUrl, proxyUrl: hlsProxyUrl, usesDirectBackend } = resolveLessonHlsUrl(
+        lessonId,
+        sessionRes.signedToken,
+        backendBase
+      );
+      let triedProxyFallback = !usesDirectBackend;
 
       const fallbackToByteRange = () => {
         if (isDisposed || !activeVideo.current) return;
@@ -175,40 +183,8 @@ export function SecureHLSVideoPlayer({
 
       if (Hls.isSupported()) {
         let networkRetries = 0;
-        const hls = new Hls({
-          enableWorker: true,
-          autoStartLoad: false,                  // Metadata/playlist only before Play tap
-          lowLatencyMode: false,
-          startFragPrefetch: true,
-          backBufferLength: 45,
-          maxBufferLength: 15,
-          maxMaxBufferLength: 45,
-          maxBufferSize: 30 * 1024 * 1024,
-          abrEwmaDefaultEstimate: 500_000,
-          capLevelToPlayerSize: true,
-          progressive: false,
-          highBufferWatchdogPeriod: 2,
-          manifestLoadingTimeOut: 15000,
-          manifestLoadingMaxRetry: 3,
-          manifestLoadingRetryDelay: 800,
-          levelLoadingMaxRetry: 3,
-          fragLoadingMaxRetry: 4,
-          fragLoadingTimeOut: 20000,
-          fragLoadingRetryDelay: 800,
-          xhrSetup: (xhr: XMLHttpRequest, url: string) => {
-            try {
-              if (!xhr.readyState) {
-                xhr.open('GET', url, true);
-              }
-              xhr.setRequestHeader('X-Climbup-Player', 'amirshaikh320340');
-              if (authToken) {
-                xhr.setRequestHeader('Authorization', `Bearer ${authToken}`);
-              }
-            } catch {
-              // Ignore header setup notice without logging tokens
-            }
-          }
-        });
+        let sustainedBufferedCount = 0;
+        const hls = new Hls(createAdaptiveHlsConfig(authToken));
 
         hlsInstanceRef.current = hls;
         hls.loadSource(hlsUrl);
@@ -217,6 +193,14 @@ export function SecureHLSVideoPlayer({
         hls.on(Hls.Events.FRAG_LOADING, () => {
           if (hlsLoadStartedRef.current) {
             startupTimerRef.current?.markFirstMediaRequest('hls_fragment');
+          }
+        });
+
+        hls.on(Hls.Events.FRAG_BUFFERED, () => {
+          networkRetries = 0;
+          sustainedBufferedCount += 1;
+          if (sustainedBufferedCount >= 3) {
+            mediaRecoveryCountRef.current = 0;
           }
         });
 
@@ -258,6 +242,7 @@ export function SecureHLSVideoPlayer({
               return;
             }
             if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+              sustainedBufferedCount = 0;
               if (mediaRecoveryCountRef.current === 0) {
                 mediaRecoveryCountRef.current++;
                 hls.recoverMediaError();
@@ -269,11 +254,19 @@ export function SecureHLSVideoPlayer({
                 fallbackToByteRange();
               }
             } else if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+              sustainedBufferedCount = 0;
+              if (!triedProxyFallback && data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR) {
+                triedProxyFallback = true;
+                hls.loadSource(hlsProxyUrl);
+                if (hlsLoadStartedRef.current) hls.startLoad();
+                return;
+              }
               networkRetries++;
-              if (networkRetries <= 2) {
+              if (networkRetries <= 6) {
+                const retryDelayMs = Math.min(6000, 1000 * Math.pow(2, networkRetries - 1));
                 setTimeout(() => {
                   if (!isDisposed && hlsLoadStartedRef.current) hls.startLoad();
-                }, 800);
+                }, retryDelayMs);
               } else {
                 fallbackToByteRange();
               }
@@ -281,10 +274,7 @@ export function SecureHLSVideoPlayer({
               fallbackToByteRange();
             }
           } else if (data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR) {
-            const v = activeVideo.current;
-            if (v && !v.paused && v.readyState >= 2) {
-              v.currentTime = Math.min(v.duration || 0, v.currentTime + 0.1);
-            }
+            nudgeBufferedGapOnly(activeVideo.current);
           }
         });
       } else if (activeVideo.current.canPlayType('application/vnd.apple.mpegurl')) {

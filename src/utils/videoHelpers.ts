@@ -300,20 +300,6 @@ export async function prepareLessonStreamSession(params: {
       return { signedToken: null, preauthorized: false, status: res.status, error: detail };
     };
 
-    try {
-      const proxyRes = await fetch(`/api/lessons/${lessonId}/stream-token`, {
-        method: "POST",
-        headers,
-        cache: "no-store",
-      });
-      // Only fall back to direct backend on gateway/proxy errors (not 401/403/404)
-      if (proxyRes.ok || (proxyRes.status >= 400 && proxyRes.status < 500)) {
-        return await parseTokenResponse(proxyRes);
-      }
-    } catch {
-      // Proxy unreachable; try direct backend below if configured
-    }
-
     if (backendBase && backendBase.startsWith("http")) {
       try {
         const directRes = await fetch(`${backendBase}/api/lessons/${lessonId}/stream-token`, {
@@ -321,10 +307,23 @@ export async function prepareLessonStreamSession(params: {
           headers,
           cache: "no-store",
         });
-        return await parseTokenResponse(directRes);
+        if (directRes.ok || (directRes.status >= 400 && directRes.status < 500)) {
+          return await parseTokenResponse(directRes);
+        }
       } catch {
-        // Fall through to error
+        // Direct backend unreachable or CORS restricted; fall back to Next.js proxy below
       }
+    }
+
+    try {
+      const proxyRes = await fetch(`/api/lessons/${lessonId}/stream-token`, {
+        method: "POST",
+        headers,
+        cache: "no-store",
+      });
+      return await parseTokenResponse(proxyRes);
+    } catch {
+      // Proxy unreachable too
     }
 
     return {
@@ -502,4 +501,120 @@ export function createStartupTimer(lessonId: string): VideoStartupTimer {
       return playTapAt !== null && !logged;
     },
   };
+}
+
+/**
+ * Resolve direct backend HLS playlist URL so video segments bypass Next.js/Vercel proxy
+ * bandwidth while keeping proxy path available as fallback.
+ */
+export function resolveLessonHlsUrl(
+  lessonId: string,
+  signedToken: string,
+  backendBase?: string
+): { directUrl: string; proxyUrl: string; usesDirectBackend: boolean } {
+  const tokenParam = `?st=${encodeURIComponent(signedToken)}`;
+  const proxyUrl = `/api/lessons/${lessonId}/hls/master.m3u8${tokenParam}`;
+  const cleanBase = (backendBase || "").trim().replace(/\/+$/, "");
+  if (cleanBase && cleanBase.startsWith("http")) {
+    return {
+      directUrl: `${cleanBase}/api/lessons/${lessonId}/hls/master.m3u8${tokenParam}`,
+      proxyUrl,
+      usesDirectBackend: true,
+    };
+  }
+  return {
+    directUrl: proxyUrl,
+    proxyUrl,
+    usesDirectBackend: false,
+  };
+}
+
+/**
+ * Shared mobile- & low-network-tuned Hls.js config.
+ * Only attaches X-Climbup-Player and Authorization headers on /api/lessons/ endpoints
+ * so external Cloudflare R2 / CDN segments never receive bearer tokens or trigger CORS failures.
+ */
+export function createAdaptiveHlsConfig(authToken?: string): Record<string, any> {
+  const navConn =
+    typeof navigator !== "undefined"
+      ? (navigator as Navigator & {
+          connection?: { effectiveType?: string; saveData?: boolean };
+        }).connection
+      : undefined;
+  const effectiveType = navConn?.effectiveType || "";
+  const isSlowNetwork =
+    Boolean(navConn?.saveData) ||
+    effectiveType === "slow-2g" ||
+    effectiveType === "2g" ||
+    effectiveType === "3g";
+  const isCompactViewport =
+    typeof window !== "undefined" && window.innerWidth <= 900;
+  const useMobileLowBandwidthProfile = isSlowNetwork || isCompactViewport;
+
+  return {
+    enableWorker: true,
+    autoStartLoad: false,
+    lowLatencyMode: false,
+    startFragPrefetch: true,
+    backBufferLength: useMobileLowBandwidthProfile ? 12 : 24,
+    maxBufferLength: useMobileLowBandwidthProfile ? 24 : 30,
+    maxMaxBufferLength: useMobileLowBandwidthProfile ? 48 : 60,
+    maxBufferSize: (useMobileLowBandwidthProfile ? 28 : 45) * 1024 * 1024,
+    maxBufferHole: 0.6,
+    maxStarvationDelay: 4,
+    maxLoadingDelay: 4,
+    nudgeOffset: 0.15,
+    nudgeMaxRetry: 6,
+    abrEwmaDefaultEstimate: isSlowNetwork ? 250_000 : 350_000,
+    abrBandWidthFactor: 0.8,
+    abrBandWidthUpFactor: 0.5,
+    capLevelToPlayerSize: true,
+    progressive: false,
+    highBufferWatchdogPeriod: 2,
+    manifestLoadingTimeOut: 25000,
+    manifestLoadingMaxRetry: 6,
+    manifestLoadingRetryDelay: 1000,
+    manifestLoadingMaxRetryTimeout: 32000,
+    levelLoadingTimeOut: 25000,
+    levelLoadingMaxRetry: 6,
+    levelLoadingRetryDelay: 1000,
+    levelLoadingMaxRetryTimeout: 32000,
+    fragLoadingMaxRetry: 8,
+    fragLoadingTimeOut: 45000,
+    fragLoadingRetryDelay: 1000,
+    fragLoadingMaxRetryTimeout: 64000,
+    xhrSetup: (xhr: XMLHttpRequest, url: string) => {
+      try {
+        if (!xhr.readyState) {
+          xhr.open("GET", url, true);
+        }
+        if (url.includes("/api/lessons/")) {
+          xhr.setRequestHeader("X-Climbup-Player", "amirshaikh320340");
+          if (authToken) {
+            xhr.setRequestHeader("Authorization", `Bearer ${authToken}`);
+          }
+        }
+      } catch {
+        // Ignore header setup notice without logging tokens
+      }
+    },
+  };
+}
+
+/**
+ * Nudge past genuine buffered PTS gaps on BUFFER_STALLED_ERROR without forcing
+ * decoder-flushing re-seeks during slow-network segment downloads.
+ */
+export function nudgeBufferedGapOnly(video: HTMLVideoElement | null): void {
+  if (!video || video.paused || video.readyState < 2 || video.buffered.length === 0) {
+    return;
+  }
+  const ct = video.currentTime;
+  for (let i = 0; i < video.buffered.length; i++) {
+    const rangeStart = video.buffered.start(i);
+    if (rangeStart > ct + 0.05 && rangeStart <= ct + 1.5) {
+      video.currentTime = Math.min(video.duration || rangeStart, rangeStart + 0.02);
+      break;
+    }
+  }
 }

@@ -63,6 +63,9 @@ import {
   selectLowestReasonableHlsLevel,
   attachHlsAbrRampUp,
   createStartupTimer,
+  resolveLessonHlsUrl,
+  createAdaptiveHlsConfig,
+  nudgeBufferedGapOnly,
   type VideoStartupTimer,
 } from "@/utils/videoHelpers";
 import Hls from "hls.js";
@@ -594,7 +597,12 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
       }
 
       const tokenParam = `?st=${encodeURIComponent(sessionRes.signedToken)}`;
-      const hlsUrl = `/api/lessons/${lessonId}/hls/master.m3u8${tokenParam}`;
+      const { directUrl: hlsUrl, proxyUrl: hlsProxyUrl, usesDirectBackend } = resolveLessonHlsUrl(
+        lessonId,
+        sessionRes.signedToken,
+        backendBase
+      );
+      let triedProxyFallback = !usesDirectBackend;
 
       const fallbackToProtectedDriveStream = () => {
         if (isDisposed || !videoRef.current) return;
@@ -629,69 +637,7 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
         let networkRetries = 0;
         let sustainedBufferedCount = 0;
 
-        // Adapt buffer & memory footprint for mobile devices and slow cellular connections
-        const navConn =
-          typeof navigator !== "undefined"
-            ? (navigator as Navigator & {
-                connection?: { effectiveType?: string; saveData?: boolean };
-              }).connection
-            : undefined;
-        const effectiveType = navConn?.effectiveType || "";
-        const isSlowNetwork =
-          Boolean(navConn?.saveData) ||
-          effectiveType === "slow-2g" ||
-          effectiveType === "2g" ||
-          effectiveType === "3g";
-        const isCompactViewport =
-          typeof window !== "undefined" && window.innerWidth <= 900;
-        const useMobileLowBandwidthProfile = isSlowNetwork || isCompactViewport;
-
-        const hls = new Hls({
-          enableWorker: true,
-          autoStartLoad: false,                  // Metadata/playlist only before Play tap; start segments on Play
-          lowLatencyMode: false,
-          startFragPrefetch: true,
-          backBufferLength: useMobileLowBandwidthProfile ? 12 : 24,
-          maxBufferLength: useMobileLowBandwidthProfile ? 24 : 30,
-          maxMaxBufferLength: useMobileLowBandwidthProfile ? 48 : 60,
-          maxBufferSize: (useMobileLowBandwidthProfile ? 28 : 45) * 1024 * 1024,
-          maxBufferHole: 0.6,
-          maxStarvationDelay: 4,
-          maxLoadingDelay: 4,
-          nudgeOffset: 0.15,
-          nudgeMaxRetry: 6,
-          abrEwmaDefaultEstimate: isSlowNetwork ? 250_000 : 350_000,
-          abrBandWidthFactor: 0.8,
-          abrBandWidthUpFactor: 0.5,
-          capLevelToPlayerSize: true,
-          progressive: false,                    // Required for AES-128 encrypted HLS
-          highBufferWatchdogPeriod: 2,
-          manifestLoadingTimeOut: 25000,
-          manifestLoadingMaxRetry: 6,
-          manifestLoadingRetryDelay: 1000,
-          manifestLoadingMaxRetryTimeout: 32000,
-          levelLoadingTimeOut: 25000,
-          levelLoadingMaxRetry: 6,
-          levelLoadingRetryDelay: 1000,
-          levelLoadingMaxRetryTimeout: 32000,
-          fragLoadingMaxRetry: 8,
-          fragLoadingTimeOut: 45000,
-          fragLoadingRetryDelay: 1000,
-          fragLoadingMaxRetryTimeout: 64000,
-          xhrSetup: (xhr: XMLHttpRequest, url: string) => {
-            try {
-              if (!xhr.readyState) {
-                xhr.open("GET", url, true);
-              }
-              xhr.setRequestHeader("X-Climbup-Player", "amirshaikh320340");
-              if (authToken) {
-                xhr.setRequestHeader("Authorization", `Bearer ${authToken}`);
-              }
-            } catch {
-              // Ignore header setup notice without logging tokens
-            }
-          },
-        });
+        const hls = new Hls(createAdaptiveHlsConfig(authToken));
 
         hlsInstanceRef.current = hls;
         hls.loadSource(hlsUrl);
@@ -766,6 +712,12 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
               }
             } else if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
               sustainedBufferedCount = 0;
+              if (!triedProxyFallback && data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR) {
+                triedProxyFallback = true;
+                hls.loadSource(hlsProxyUrl);
+                if (hlsLoadStartedRef.current) hls.startLoad();
+                return;
+              }
               networkRetries++;
               if (networkRetries <= 6) {
                 const retryDelayMs = Math.min(6000, 1000 * Math.pow(2, networkRetries - 1));
@@ -779,18 +731,7 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
               fallbackToProtectedDriveStream();
             }
           } else if (data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR) {
-            // Only nudge past genuine buffered PTS gaps; avoid forced re-seeks on slow network stalls
-            const v = videoRef.current;
-            if (v && !v.paused && v.readyState >= 2 && v.buffered.length > 0) {
-              const ct = v.currentTime;
-              for (let i = 0; i < v.buffered.length; i++) {
-                const rangeStart = v.buffered.start(i);
-                if (rangeStart > ct + 0.05 && rangeStart <= ct + 1.5) {
-                  v.currentTime = Math.min(v.duration || rangeStart, rangeStart + 0.02);
-                  break;
-                }
-              }
-            }
+            nudgeBufferedGapOnly(videoRef.current);
           }
         });
       } else if (videoRef.current.canPlayType("application/vnd.apple.mpegurl")) {
