@@ -131,6 +131,7 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
   const handleJoinGoogleMeet = async (sessionId: string) => {
     if (!currentUser?.email) {
       showToast("Please log in with your registered account to join.", "error");
+      setAuthMode("login");
       setAuthOpen(true);
       return;
     }
@@ -141,21 +142,37 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
     }
     setIsJoiningLiveMeet(true);
     try {
+      const supabase = createClient();
+      const { data: sessData } = await supabase.auth.getSession();
+      const accessToken = sessData?.session?.access_token || authToken;
+      if (!accessToken) {
+        showToast("Please sign in again to verify your Google Meet access.", "error");
+        setAuthMode("login");
+        setAuthOpen(true);
+        return;
+      }
+
       const baseUrl = getBackendBaseUrl();
       const res = await fetch(`${baseUrl}/api/live/join-meet`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${accessToken}`
+        },
         body: JSON.stringify({
           session_id: sessionId,
-          student_email: currentUser.email,
-          user_id: currentUser.id
+          token: accessToken
         })
       });
       const data = await res.json();
       if (res.ok && (data.authorized || data.status === "authorized") && data.meet_url) {
         window.open(data.meet_url, "_blank", "noopener,noreferrer");
-        showToast(`Authorized! Opening Google Meet for ${currentUser.email}`, "success");
+        showToast(`Verified! Opening Google Meet as ${data.student_email || currentUser.email}`, "success");
       } else {
+        if (res.status === 401) {
+          setAuthMode("login");
+          setAuthOpen(true);
+        }
         showToast(data.detail || "Access Denied: Only enrolled students can join this live session.", "error");
       }
     } catch (e: any) {
@@ -1541,14 +1558,32 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
 
               <div className="liveBannerRight">
                 {liveSession.status === "live" ? (
-                  <button
-                    onClick={() => handleJoinGoogleMeet(liveSession.id)}
-                    disabled={isJoiningLiveMeet}
-                    className="btnJoinGoogleMeet"
-                  >
-                    <ExternalLink size={16} />
-                    {isJoiningLiveMeet ? "Verifying..." : "Join Live Class (Google Meet)"}
-                  </button>
+                  !currentUser ? (
+                    <button
+                      onClick={() => { setAuthMode("login"); setAuthOpen(true); }}
+                      className="btnJoinGoogleMeet"
+                    >
+                      <Lock size={15} />
+                      Sign In to Join Live Class
+                    </button>
+                  ) : !isEnrolled ? (
+                    <button
+                      onClick={handleEnroll}
+                      className="btnJoinGoogleMeet"
+                    >
+                      <Lock size={15} />
+                      Enroll Free to Join Meet
+                    </button>
+                  ) : (
+                    <button
+                      onClick={() => handleJoinGoogleMeet(liveSession.id)}
+                      disabled={isJoiningLiveMeet}
+                      className="btnJoinGoogleMeet"
+                    >
+                      <ExternalLink size={16} />
+                      {isJoiningLiveMeet ? "Verifying Account..." : "Join Live Class (Google Meet)"}
+                    </button>
+                  )
                 ) : (
                   <div className="scheduledNoticeBadge">
                     <Clock size={14} /> Starts Soon
