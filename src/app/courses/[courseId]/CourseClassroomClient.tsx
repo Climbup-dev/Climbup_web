@@ -1218,7 +1218,7 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
       setUtrInput("");
       const st = await fetchMyPaymentStatus(course.id, authToken);
       if (st) setPaymentStatusData(st);
-      showToast("UTR submitted! Admin will approve your access in 1 click shortly.", "success");
+      showToast("Thanks for your payment! Your request is submitted and an admin will approve access shortly.", "success");
     } finally {
       setSubmittingUtr(false);
     }
@@ -1656,12 +1656,16 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                     {isPaidCourse ? `PAID COURSE · ₹${coursePrice}` : "PREMIUM ENROLLED ACCESS"}
                   </span>
                   <h3 className="classroomLockedTitle">
-                    {payStatus === "pending" ? "Payment Verification Pending" : "Lesson Video is Locked"}
+                    {payStatus === "pending" ? "Thanks for Your Payment!" : "Lesson Video is Locked"}
                   </h3>
                   <p className="classroomLockedSubtitle">
                     {payStatus === "pending" ? (
                       <>
-                        Your UTR (<strong>{paymentStatusData?.request?.utr_number}</strong>) for <strong>{course.title}</strong> is waiting for 1-click Admin approval.
+                        We&apos;ve received your payment UTR (<strong>{paymentStatusData?.request?.utr_number}</strong>) for <strong>{course.title}</strong>. An admin will verify and approve your access shortly. Need help? Call / WhatsApp{" "}
+                        <a href="tel:+919225170576" style={{ color: "#93c5fd", fontWeight: 700, textDecoration: "underline" }}>
+                          9225170576
+                        </a>
+                        .
                       </>
                     ) : (
                       <>
@@ -2726,31 +2730,71 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
             </div>
 
             {payStatus === "pending" && paymentStatusData?.request ? (
-              <div style={{ background: "#fffbeb", border: "1px solid #fde68a", borderRadius: "14px", padding: "18px", textAlign: "center" }}>
-                <div style={{ fontSize: "15px", fontWeight: 800, color: "#92400e", marginBottom: "6px" }}>
-                  Verification Pending
-                </div>
-                <p style={{ fontSize: "13px", color: "#78350f", margin: "0 0 12px", lineHeight: "1.5" }}>
-                  Submitted UTR: <strong>{paymentStatusData.request.utr_number}</strong> for <strong>₹{paymentStatusData.request.amount}</strong>.<br />
-                  Course unlocks immediately after Admin approves.
-                </p>
-                <button
-                  type="button"
-                  onClick={handleRefreshPaymentStatus}
-                  disabled={checkingPaymentStatus}
+              <div
+                style={{
+                  background: "linear-gradient(180deg, #f0fdf4 0%, #eff6ff 100%)",
+                  border: "1px solid #bbf7d0",
+                  borderRadius: "16px",
+                  padding: "22px 18px",
+                  textAlign: "center",
+                }}
+              >
+                <div
                   style={{
-                    padding: "10px 18px",
-                    borderRadius: "10px",
-                    border: "none",
-                    background: "linear-gradient(135deg, #2563eb, #1d4ed8)",
-                    color: "#ffffff",
-                    fontWeight: 700,
-                    fontSize: "13px",
-                    cursor: "pointer",
+                    width: "48px",
+                    height: "48px",
+                    borderRadius: "50%",
+                    background: "#dcfce7",
+                    border: "1px solid #86efac",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    margin: "0 auto 12px",
                   }}
                 >
-                  {checkingPaymentStatus ? "Checking..." : "Refresh Approval Status"}
-                </button>
+                  <CheckCircle2 size={24} color="#16a34a" />
+                </div>
+                <div style={{ fontSize: "17px", fontWeight: 800, color: "#0f172a", marginBottom: "6px" }}>
+                  Thanks for Your Payment!
+                </div>
+                <p style={{ fontSize: "13.5px", color: "#334155", margin: "0 0 12px", lineHeight: "1.55" }}>
+                  We&apos;ve received your payment request and our team will verify and approve your course access shortly.
+                </p>
+                <div
+                  style={{
+                    display: "inline-block",
+                    padding: "6px 12px",
+                    borderRadius: "999px",
+                    background: "#ffffff",
+                    border: "1px solid #cbd5e1",
+                    fontSize: "12px",
+                    color: "#1e293b",
+                    marginBottom: "16px",
+                  }}
+                >
+                  UTR: <strong>{paymentStatusData.request.utr_number}</strong> &bull;{" "}
+                  <strong>₹{Number(paymentStatusData.request.amount).toLocaleString("en-IN")}</strong>
+                </div>
+                <div>
+                  <button
+                    type="button"
+                    onClick={handleRefreshPaymentStatus}
+                    disabled={checkingPaymentStatus}
+                    style={{
+                      padding: "10px 20px",
+                      borderRadius: "10px",
+                      border: "none",
+                      background: "linear-gradient(135deg, #2563eb, #1d4ed8)",
+                      color: "#ffffff",
+                      fontWeight: 700,
+                      fontSize: "13px",
+                      cursor: "pointer",
+                      boxShadow: "0 4px 12px rgba(37, 99, 235, 0.25)",
+                    }}
+                  >
+                    {checkingPaymentStatus ? "Checking Status..." : "Refresh Approval Status"}
+                  </button>
+                </div>
               </div>
             ) : (
               <>
@@ -2860,6 +2904,66 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                 )}
               </>
             )}
+
+            {/* Support Contact Footer (Call / WhatsApp) */}
+            <div
+              style={{
+                marginTop: "16px",
+                paddingTop: "14px",
+                borderTop: "1px solid #e2e8f0",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                gap: "8px",
+                textAlign: "center",
+              }}
+            >
+              <span style={{ fontSize: "12px", color: "#475569", fontWeight: 500 }}>
+                Facing any issue? Call or WhatsApp us for quick help:
+              </span>
+              <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", justifyContent: "center" }}>
+                <a
+                  href={`https://wa.me/919225170576?text=${encodeURIComponent(
+                    `Hi, I need help with payment/enrollment for "${course.title}"${paymentStatusData?.request?.utr_number ? ` (UTR: ${paymentStatusData.request.utr_number})` : ""}.`
+                  )}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "5px",
+                    padding: "6px 12px",
+                    borderRadius: "8px",
+                    background: "#ecfdf5",
+                    border: "1px solid #a7f3d0",
+                    color: "#047857",
+                    fontSize: "12px",
+                    fontWeight: 700,
+                    textDecoration: "none",
+                  }}
+                >
+                  WhatsApp: +91 9225170576
+                </a>
+                <a
+                  href="tel:+919225170576"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "5px",
+                    padding: "6px 12px",
+                    borderRadius: "8px",
+                    background: "#eff6ff",
+                    border: "1px solid #bfdbfe",
+                    color: "#1d4ed8",
+                    fontSize: "12px",
+                    fontWeight: 700,
+                    textDecoration: "none",
+                  }}
+                >
+                  Call: 9225170576
+                </a>
+              </div>
+            </div>
           </div>
         </div>
       )}
