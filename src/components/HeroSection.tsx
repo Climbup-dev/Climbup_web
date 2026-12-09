@@ -76,11 +76,7 @@ export default function HeroSection() {
 
   const handleCourseCardClick = (e: React.MouseEvent) => {
     e.preventDefault();
-    if (currentUser) {
-      router.push("/courses/course-python-course-fe87");
-    } else {
-      openAuth("register");
-    }
+    router.push("/courses");
   };
 
   return (
@@ -164,7 +160,7 @@ export default function HeroSection() {
           </div>
         </div>
 
-        {/* Right Column: Fixed Course Preview Card with Play Button */}
+        {/* Right Column: Clean Interactive Classroom Preview Card */}
         <div className="heroIllustrationWrapper">
           <div
             role="button"
@@ -177,28 +173,46 @@ export default function HeroSection() {
               }
             }}
             className="simpleVideoPlayerCard"
-            aria-label="Open Python and AI Course"
+            aria-label="Explore PractQ Courses and Classroom"
           >
             <div className="videoCanvasWrapper">
-              {/* Fixed Course Preview Image */}
               <Image
-                src="/images/data-science-project-series.jpg"
-                alt="45 Data Science Project Series: Learn, Practise, Build Real Projects"
+                src="/images/practq-hero-preview.webp"
+                alt="PractQ Interactive Engineering Classroom Preview"
                 fill
                 priority
+                quality={85}
                 sizes="(max-width: 768px) 100vw, 580px"
                 className="coursePosterImage"
               />
 
-              {/* Dark subtle overlay for contrast */}
+              {/* Subtle edge gradient for play button & caption legibility */}
               <div className="videoPosterOverlay" />
 
-              {/* Pulsing ripple ring */}
-              <div className="playPulseRipple" />
+              {/* Top-left minimal glass pill */}
+              <div className="heroPreviewBadge">
+                <span className="heroPreviewBadgeDot" />
+                <span>PractQ Classroom</span>
+              </div>
 
-              {/* Centered Play Button */}
-              <div className="bigCenteredPlayBtn" aria-hidden="true">
-                <Play size={36} fill="#021526" color="#021526" style={{ marginLeft: "4px" }} />
+              {/* Clean frosted-white Play medallion */}
+              <div className="heroPlayTriggerGroup" aria-hidden="true">
+                <div className="bigCenteredPlayBtn">
+                  <Play size={26} fill="#2563eb" color="#2563eb" style={{ marginLeft: "3px" }} />
+                </div>
+                <span className="heroPlayCaption">Preview Classroom</span>
+              </div>
+
+              {/* Bottom clean metadata strip */}
+              <div className="heroPreviewFooter">
+                <div className="heroPreviewMeta">
+                  <span className="heroPreviewTitle">Hands-On Coding &amp; AI Projects</span>
+                  <span className="heroPreviewSub">HD Encrypted Lectures • Live Mentorship</span>
+                </div>
+                <span className="heroPreviewCta">
+                  <span>Browse</span>
+                  <ArrowRight size={14} />
+                </span>
               </div>
             </div>
           </div>
