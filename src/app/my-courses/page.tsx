@@ -275,14 +275,18 @@ export default function MyCoursesPage() {
                   <div className="enrolledCardBody">
                     <div className="enrolledInstructorRow">
                       <div className="instructorAvatarCircle">
-                        {course.instructor.name.split(" ").map(n => n[0]).join("")}
+                        {(course.instructor.name || "C").trim().split(/\s+/).map(n => n[0] || "").join("").slice(0, 2) || "C"}
                       </div>
                       <span className="instructorNameText">{course.instructor.name}</span>
                     </div>
 
                     <h3 className="enrolledCardTitle">{course.title}</h3>
 
-                    {nextLesson && progress < 100 && (
+                    {totalLessons === 0 ? (
+                      <p className="nextLessonSnippet">
+                        <span className="nextLabel">Status:</span> Lectures coming soon
+                      </p>
+                    ) : nextLesson && progress < 100 && (
                       <p className="nextLessonSnippet">
                         <span className="nextLabel">Next:</span> {nextLesson.title}
                       </p>

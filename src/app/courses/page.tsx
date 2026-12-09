@@ -42,8 +42,8 @@ function CoursesContent() {
       setLoadingCourses(true);
       try {
         const liveCourses = await fetchAllCourses();
-        if (isMounted && liveCourses && liveCourses.length > 0) {
-          setAllCourses(liveCourses);
+        if (isMounted) {
+          setAllCourses(Array.isArray(liveCourses) ? liveCourses : []);
         }
       } catch (err) {
         console.error("Failed to fetch live courses from Supabase:", err);
@@ -158,17 +158,25 @@ function CoursesContent() {
         ) : filteredCourses.length === 0 ? (
           <div className="coursesEmptyState">
             <BookOpen size={48} color="#3b82f6" style={{ margin: "0 auto 16px", opacity: 0.6 }} />
-            <h3>No courses found</h3>
+            <h3>{allCourses.length === 0 ? "Courses Launching Soon" : "No courses found"}</h3>
             <p>
-              Try adjusting your search query to find courses.
+              {allCourses.length === 0
+                ? "New hands-on courses and recorded video lectures are being prepared. Check back shortly!"
+                : "Try adjusting your search query to find courses."}
             </p>
-            <button
-              type="button"
-              className="resetFiltersBtn"
-              onClick={() => setSearchQuery("")}
-            >
-              Clear Search
-            </button>
+            {allCourses.length === 0 ? (
+              <Link href="/" className="resetFiltersBtn" style={{ textDecoration: "none", display: "inline-block" }}>
+                Back to Home
+              </Link>
+            ) : (
+              <button
+                type="button"
+                className="resetFiltersBtn"
+                onClick={() => setSearchQuery("")}
+              >
+                Clear Search
+              </button>
+            )}
           </div>
         ) : (
           <div className="coursesGrid">

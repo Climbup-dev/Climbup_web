@@ -33,17 +33,21 @@ export default function HomeSections() {
   const [authOpen, setAuthOpen] = useState(false);
   const [entryMode, setEntryMode] = useState<EntryMode>("login");
   const [courses, setCourses] = useState<Course[]>([]);
+  const [loadingCourses, setLoadingCourses] = useState(true);
 
   useEffect(() => {
     let isMounted = true;
     async function loadLiveCourses() {
+      setLoadingCourses(true);
       try {
         const live = await fetchAllCourses();
-        if (isMounted && live && live.length > 0) {
-          setCourses(live);
+        if (isMounted) {
+          setCourses(Array.isArray(live) ? live : []);
         }
       } catch (err) {
         console.warn("HomeSections fetchAllCourses fallback:", err);
+      } finally {
+        if (isMounted) setLoadingCourses(false);
       }
     }
     loadLiveCourses();
@@ -75,6 +79,39 @@ export default function HomeSections() {
           </div>
 
           {/* Course Cards Grid - Perfectly Centered on Mobile, Tablet & PC */}
+          {loadingCourses ? (
+            <div style={{ textAlign: "center", padding: "48px 20px", color: "#475569" }}>
+              <div style={{
+                width: "40px",
+                height: "40px",
+                borderRadius: "50%",
+                border: "3px solid rgba(37, 99, 235, 0.15)",
+                borderTopColor: "#2563eb",
+                animation: "spin 0.85s linear infinite",
+                margin: "0 auto 14px"
+              }} />
+              <p style={{ margin: 0, fontSize: "14.5px", fontWeight: 600 }}>Loading featured courses...</p>
+            </div>
+          ) : displayedCourses.length === 0 ? (
+            <div style={{
+              maxWidth: "560px",
+              margin: "0 auto",
+              background: "#ffffff",
+              border: "1px solid #bfdbfe",
+              borderRadius: "20px",
+              padding: "40px 28px",
+              textAlign: "center",
+              boxShadow: "0 14px 36px rgba(15, 23, 42, 0.06)"
+            }}>
+              <BookOpen size={42} color="#2563eb" style={{ margin: "0 auto 14px", opacity: 0.8 }} />
+              <h3 style={{ fontSize: "20px", fontWeight: 800, color: "#0f172a", margin: "0 0 8px" }}>
+                New Courses Launching Soon
+              </h3>
+              <p style={{ fontSize: "14.5px", color: "#475569", lineHeight: "1.6", margin: 0 }}>
+                Fresh hands-on video courses and live workshops are being prepared for launch. Stay tuned!
+              </p>
+            </div>
+          ) : (
           <div className="featuredCoursesGrid">
             {displayedCourses.map((course) => (
               <div key={course.id} className="featuredCourseCard">
@@ -156,6 +193,7 @@ export default function HomeSections() {
               </div>
             ))}
           </div>
+          )}
 
           <div style={{ textAlign: "center", marginTop: "40px" }}>
             <Link

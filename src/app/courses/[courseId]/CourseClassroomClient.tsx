@@ -166,6 +166,7 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
   };
 
   const [course, setCourse] = useState<Course | null>(null);
+  const [courseLoading, setCourseLoading] = useState(true);
   const [activeLesson, setActiveLesson] = useState<CourseLesson | null>(null);
   const [activeTab, setActiveTab] = useState<TabType>("overview");
 
@@ -771,16 +772,24 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
   // Load course data from Supabase
   useEffect(() => {
     let isMounted = true;
+    setCourseLoading(true);
+    setCourse(null);
+    setActiveLesson(null);
     async function loadLiveCourse() {
       try {
         const loaded = await fetchCourseById(courseId);
-        if (loaded && isMounted) {
+        if (isMounted) {
           setCourse(loaded);
-          setActiveLesson((prev) => prev || loaded.modules[0]?.lessons[0] || null);
+          const firstLesson = loaded?.modules?.find((m) => m.lessons && m.lessons.length > 0)?.lessons?.[0] || null;
+          setActiveLesson(firstLesson);
           setUseDrivePlayer(false);
         }
       } catch (err) {
         console.error("Error loading course from Supabase:", err);
+      } finally {
+        if (isMounted) {
+          setCourseLoading(false);
+        }
       }
     }
     loadLiveCourse();
@@ -962,6 +971,89 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
             onClose={() => setAuthOpen(false)}
           />
         )}
+      </div>
+    );
+  }
+
+  if (!course && !courseLoading) {
+    return (
+      <div
+        style={{
+          minHeight: "100vh",
+          background: "#f4f8fc",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          color: "#0f172a",
+          padding: "24px",
+        }}
+      >
+        <div
+          style={{
+            maxWidth: "480px",
+            width: "100%",
+            background: "#ffffff",
+            border: "1px solid #bfdbfe",
+            borderRadius: "20px",
+            padding: "40px 32px",
+            textAlign: "center",
+            boxShadow: "0 20px 45px rgba(15, 23, 42, 0.08)",
+          }}
+        >
+          <div
+            style={{
+              width: "60px",
+              height: "60px",
+              borderRadius: "50%",
+              background: "rgba(37, 99, 235, 0.08)",
+              border: "1px solid rgba(37, 99, 235, 0.2)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              margin: "0 auto 20px",
+            }}
+          >
+            <ListVideo size={28} color="#2563eb" />
+          </div>
+          <h2 style={{ fontSize: "22px", fontWeight: 800, marginBottom: "10px", color: "#0f172a" }}>
+            Course Not Found
+          </h2>
+          <p style={{ color: "#475569", fontSize: "14.5px", lineHeight: "1.6", marginBottom: "24px" }}>
+            This course may have been removed or is not yet published in the catalog.
+          </p>
+          <div style={{ display: "flex", gap: "12px", justifyContent: "center", flexWrap: "wrap" }}>
+            <Link
+              href="/courses"
+              style={{
+                padding: "12px 22px",
+                background: "linear-gradient(135deg, #3b82f6, #1d4ed8)",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: "14px",
+                borderRadius: "10px",
+                textDecoration: "none",
+                boxShadow: "0 4px 16px rgba(37, 99, 235, 0.28)",
+              }}
+            >
+              Browse Courses
+            </Link>
+            <Link
+              href="/"
+              style={{
+                padding: "12px 20px",
+                background: "#ffffff",
+                border: "1px solid #cbd5e1",
+                color: "#0f172a",
+                fontWeight: 600,
+                fontSize: "14px",
+                borderRadius: "10px",
+                textDecoration: "none",
+              }}
+            >
+              Back to Home
+            </Link>
+          </div>
+        </div>
       </div>
     );
   }
@@ -1240,6 +1332,32 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
 
   const renderCurriculumList = () => {
     if (!course) return null;
+    const hasAnyLessons = course.modules?.some((m) => m.lessons && m.lessons.length > 0);
+    if (!course.modules || course.modules.length === 0 || !hasAnyLessons) {
+      return (
+        <div style={{ padding: "32px 20px", textAlign: "center", color: "#475569" }}>
+          <div style={{
+            width: "48px",
+            height: "48px",
+            borderRadius: "12px",
+            background: "#eff6ff",
+            border: "1px solid #bfdbfe",
+            display: "grid",
+            placeItems: "center",
+            margin: "0 auto 14px",
+            color: "#2563eb"
+          }}>
+            <ListVideo size={22} />
+          </div>
+          <h4 style={{ fontSize: "15px", fontWeight: 700, color: "#0f172a", margin: "0 0 6px" }}>
+            No Lectures Published Yet
+          </h4>
+          <p style={{ fontSize: "13px", lineHeight: "1.55", color: "#64748b", margin: 0 }}>
+            Your instructor is preparing video lectures for this course. Check back soon!
+          </p>
+        </div>
+      );
+    }
     return (
       <div style={{ overflowY: "auto", padding: "16px", flexGrow: 1 }}>
         {course.modules.map((mod) => (
@@ -1453,7 +1571,59 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
             }}
             onClick={() => resetControlsTimeout()}
           >
-            {!isEnrolled && !activeLesson?.is_free_preview ? (
+            {totalLessonsCount === 0 ? (
+              <div style={{
+                width: "100%",
+                height: "100%",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                justifyContent: "center",
+                padding: "28px 24px",
+                textAlign: "center",
+                background: "radial-gradient(circle at top, rgba(37, 99, 235, 0.16), rgba(2, 6, 23, 0.98))",
+                color: "#e2e8f0"
+              }}>
+                <div style={{
+                  width: "58px",
+                  height: "58px",
+                  borderRadius: "16px",
+                  background: "rgba(37, 99, 235, 0.18)",
+                  border: "1px solid rgba(96, 165, 250, 0.35)",
+                  display: "grid",
+                  placeItems: "center",
+                  marginBottom: "16px",
+                  color: "#60a5fa"
+                }}>
+                  <ListVideo size={28} />
+                </div>
+                <h3 style={{ fontSize: "20px", fontWeight: 800, color: "#ffffff", margin: "0 0 8px" }}>
+                  Lectures Coming Soon
+                </h3>
+                <p style={{ fontSize: "14px", color: "#94a3b8", maxWidth: "430px", lineHeight: "1.6", margin: "0 0 18px" }}>
+                  This course has been created by <strong>{course.instructor.name}</strong> and video lectures are currently being uploaded.
+                </p>
+                {!isEnrolled && (
+                  <button
+                    type="button"
+                    onClick={handleEnroll}
+                    style={{
+                      padding: "10px 20px",
+                      background: "linear-gradient(135deg, #3b82f6, #2563eb)",
+                      border: "none",
+                      borderRadius: "10px",
+                      color: "#ffffff",
+                      fontWeight: 700,
+                      fontSize: "13.5px",
+                      cursor: "pointer",
+                      boxShadow: "0 4px 16px rgba(37, 99, 235, 0.35)"
+                    }}
+                  >
+                    Enroll Free to Get Started
+                  </button>
+                )}
+              </div>
+            ) : !isEnrolled && !activeLesson?.is_free_preview ? (
               <div className="classroomLockedOverlay">
                 <div className="classroomLockedCard">
                   <div className="classroomLockedIconBadge">
@@ -1869,10 +2039,10 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
           <div className="lessonHeaderRow">
             <div className="lessonHeaderInfo">
               <h2>
-                {activeLesson?.title}
+                {activeLesson?.title || course.title}
               </h2>
               <span className="lessonHeaderMeta">
-                Duration: {activeLesson?.duration} • Instructor: {course.instructor.name}
+                {activeLesson ? `Duration: ${activeLesson.duration}` : "0 Lectures Uploaded Yet"} • Instructor: {course.instructor.name}
               </span>
             </div>
           </div>
@@ -1912,19 +2082,23 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                   About this Course & Current Module
                 </h3>
                 <p style={{ color: "#334155", lineHeight: "1.65", fontSize: "15px", marginBottom: "20px" }}>
-                  {course.description}
+                  {course.description || `Learn ${course.title} with hands-on video lectures and practical exercises.`}
                 </p>
 
-                <h4 style={{ fontSize: "16px", fontWeight: 700, color: "#2563eb", marginBottom: "10px" }}>
-                  What You Will Master:
-                </h4>
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: "10px", marginBottom: "24px" }}>
-                  {course.skillsGained.map((skill) => (
-                    <div key={skill} style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "14px", color: "#1e293b", fontWeight: 500 }}>
-                      <CheckCircle2 size={16} color="#2563eb" /> {skill}
+                {course.skillsGained && course.skillsGained.length > 0 && (
+                  <>
+                    <h4 style={{ fontSize: "16px", fontWeight: 700, color: "#2563eb", marginBottom: "10px" }}>
+                      What You Will Master:
+                    </h4>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: "10px", marginBottom: "24px" }}>
+                      {course.skillsGained.map((skill) => (
+                        <div key={skill} style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "14px", color: "#1e293b", fontWeight: 500 }}>
+                          <CheckCircle2 size={16} color="#2563eb" /> {skill}
+                        </div>
+                      ))}
                     </div>
-                  ))}
-                </div>
+                  </>
+                )}
 
                 <div style={{
                   background: "#f8fafc",
@@ -1968,6 +2142,24 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                 </div>
               ) : (
                 <div className="tabContentFadeIn">
+                  {!course.resources || course.resources.length === 0 ? (
+                    <div style={{
+                      background: "#ffffff",
+                      border: "1px solid #e2e8f0",
+                      borderRadius: "16px",
+                      padding: "36px 24px",
+                      textAlign: "center",
+                      color: "#475569"
+                    }}>
+                      <FolderDown size={36} color="#60a5fa" style={{ margin: "0 auto 12px" }} />
+                      <h4 style={{ fontSize: "16px", fontWeight: 700, color: "#0f172a", margin: "0 0 6px" }}>
+                        No Resources Added Yet
+                      </h4>
+                      <p style={{ fontSize: "13.5px", color: "#64748b", margin: 0 }}>
+                        Slides, source code, and downloadable notes will appear here once shared by your instructor.
+                      </p>
+                    </div>
+                  ) : (
                   <div style={{ display: "grid", gap: "10px" }}>
                     {course.resources.map((res) => (
                       <div
@@ -2035,6 +2227,7 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                       </div>
                     ))}
                   </div>
+                  )}
                 </div>
               )
             )}
@@ -2198,7 +2391,17 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
 
                 {/* Modules & Continuous Lesson Playlist */}
                 <div>
-                  {course.modules.map((mod, modIdx) => {
+                  {(!course.modules || course.modules.length === 0 || totalLessonsCount === 0) ? (
+                    <div style={{ padding: "36px 20px", textAlign: "center", color: "#475569" }}>
+                      <ListVideo size={32} color="#60a5fa" style={{ margin: "0 auto 10px" }} />
+                      <h4 style={{ fontSize: "15px", fontWeight: 700, color: "#0f172a", margin: "0 0 6px" }}>
+                        No Lectures Published Yet
+                      </h4>
+                      <p style={{ fontSize: "13px", color: "#64748b", margin: 0 }}>
+                        The instructor is preparing video lectures for this course. Check back soon!
+                      </p>
+                    </div>
+                  ) : course.modules.map((mod, modIdx) => {
                     const completedInMod = mod.lessons.filter((l) => completedLessonIds.includes(l.id)).length;
 
                     return (
