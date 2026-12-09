@@ -208,8 +208,20 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
   const sessionReadyRef = useRef<{ signedToken: string | null; preauthorized: boolean } | null>(null);
   const pendingPlayRef = useRef<boolean>(false);
 
+  const waitingSpinnerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTimeUiSyncRef = useRef<number>(0);
+
+  const clearWaitingSpinnerTimer = () => {
+    if (waitingSpinnerTimerRef.current) {
+      clearTimeout(waitingSpinnerTimerRef.current);
+      waitingSpinnerTimerRef.current = null;
+    }
+  };
+
   // Reset video loading state whenever lesson changes
   useEffect(() => {
+    clearWaitingSpinnerTimer();
+    lastTimeUiSyncRef.current = 0;
     setIsVideoLoading(true);
     setVideoPlaybackError(false);
     setVideoErrorMessage("Video playback interrupted or format unsupported.");
@@ -615,26 +627,57 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
 
       if (Hls.isSupported()) {
         let networkRetries = 0;
+        let sustainedBufferedCount = 0;
+
+        // Adapt buffer & memory footprint for mobile devices and slow cellular connections
+        const navConn =
+          typeof navigator !== "undefined"
+            ? (navigator as Navigator & {
+                connection?: { effectiveType?: string; saveData?: boolean };
+              }).connection
+            : undefined;
+        const effectiveType = navConn?.effectiveType || "";
+        const isSlowNetwork =
+          Boolean(navConn?.saveData) ||
+          effectiveType === "slow-2g" ||
+          effectiveType === "2g" ||
+          effectiveType === "3g";
+        const isCompactViewport =
+          typeof window !== "undefined" && window.innerWidth <= 900;
+        const useMobileLowBandwidthProfile = isSlowNetwork || isCompactViewport;
+
         const hls = new Hls({
           enableWorker: true,
           autoStartLoad: false,                  // Metadata/playlist only before Play tap; start segments on Play
           lowLatencyMode: false,
           startFragPrefetch: true,
-          backBufferLength: 45,
-          maxBufferLength: 15,                   // Faster initial startup without over-buffering upfront
-          maxMaxBufferLength: 45,
-          maxBufferSize: 30 * 1024 * 1024,
-          abrEwmaDefaultEstimate: 500_000,       // Conservative startup estimate before first throughput sample
+          backBufferLength: useMobileLowBandwidthProfile ? 12 : 24,
+          maxBufferLength: useMobileLowBandwidthProfile ? 24 : 30,
+          maxMaxBufferLength: useMobileLowBandwidthProfile ? 48 : 60,
+          maxBufferSize: (useMobileLowBandwidthProfile ? 28 : 45) * 1024 * 1024,
+          maxBufferHole: 0.6,
+          maxStarvationDelay: 4,
+          maxLoadingDelay: 4,
+          nudgeOffset: 0.15,
+          nudgeMaxRetry: 6,
+          abrEwmaDefaultEstimate: isSlowNetwork ? 250_000 : 350_000,
+          abrBandWidthFactor: 0.8,
+          abrBandWidthUpFactor: 0.5,
           capLevelToPlayerSize: true,
           progressive: false,                    // Required for AES-128 encrypted HLS
           highBufferWatchdogPeriod: 2,
-          manifestLoadingTimeOut: 15000,
-          manifestLoadingMaxRetry: 3,
-          manifestLoadingRetryDelay: 800,
-          levelLoadingMaxRetry: 3,
-          fragLoadingMaxRetry: 4,
-          fragLoadingTimeOut: 20000,
-          fragLoadingRetryDelay: 800,
+          manifestLoadingTimeOut: 25000,
+          manifestLoadingMaxRetry: 6,
+          manifestLoadingRetryDelay: 1000,
+          manifestLoadingMaxRetryTimeout: 32000,
+          levelLoadingTimeOut: 25000,
+          levelLoadingMaxRetry: 6,
+          levelLoadingRetryDelay: 1000,
+          levelLoadingMaxRetryTimeout: 32000,
+          fragLoadingMaxRetry: 8,
+          fragLoadingTimeOut: 45000,
+          fragLoadingRetryDelay: 1000,
+          fragLoadingMaxRetryTimeout: 64000,
           xhrSetup: (xhr: XMLHttpRequest, url: string) => {
             try {
               if (!xhr.readyState) {
@@ -657,6 +700,14 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
         hls.on(Hls.Events.FRAG_LOADING, () => {
           if (hlsLoadStartedRef.current) {
             startupTimerRef.current?.markFirstMediaRequest("hls_fragment");
+          }
+        });
+
+        hls.on(Hls.Events.FRAG_BUFFERED, () => {
+          networkRetries = 0;
+          sustainedBufferedCount += 1;
+          if (sustainedBufferedCount >= 3) {
+            mediaRecoveryCountRef.current = 0;
           }
         });
 
@@ -702,6 +753,7 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
               return;
             }
             if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+              sustainedBufferedCount = 0;
               if (mediaRecoveryCountRef.current === 0) {
                 mediaRecoveryCountRef.current++;
                 hls.recoverMediaError();
@@ -713,11 +765,13 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                 fallbackToProtectedDriveStream();
               }
             } else if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+              sustainedBufferedCount = 0;
               networkRetries++;
-              if (networkRetries <= 2) {
+              if (networkRetries <= 6) {
+                const retryDelayMs = Math.min(6000, 1000 * Math.pow(2, networkRetries - 1));
                 setTimeout(() => {
                   if (!isDisposed && hlsLoadStartedRef.current) hls.startLoad();
-                }, 800);
+                }, retryDelayMs);
               } else {
                 fallbackToProtectedDriveStream();
               }
@@ -725,9 +779,17 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
               fallbackToProtectedDriveStream();
             }
           } else if (data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR) {
+            // Only nudge past genuine buffered PTS gaps; avoid forced re-seeks on slow network stalls
             const v = videoRef.current;
-            if (v && !v.paused && v.readyState >= 2) {
-              v.currentTime = Math.min(v.duration || 0, v.currentTime + 0.1);
+            if (v && !v.paused && v.readyState >= 2 && v.buffered.length > 0) {
+              const ct = v.currentTime;
+              for (let i = 0; i < v.buffered.length; i++) {
+                const rangeStart = v.buffered.start(i);
+                if (rangeStart > ct + 0.05 && rangeStart <= ct + 1.5) {
+                  v.currentTime = Math.min(v.duration || rangeStart, rangeStart + 0.02);
+                  break;
+                }
+              }
             }
           }
         });
@@ -752,6 +814,7 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
 
     return () => {
       isDisposed = true;
+      clearWaitingSpinnerTimer();
       cleanupAbrRamp?.();
       if (hlsInstanceRef.current) {
         try {
@@ -1085,172 +1148,40 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
           alignItems: "center",
           justifyContent: "center",
           color: "#0f172a",
-          padding: "24px",
-          position: "relative",
-          overflow: "hidden"
+          padding: "24px"
         }}
       >
-        {/* Ambient glow decoration */}
         <div
           style={{
-            position: "absolute",
-            top: "20%",
-            left: "50%",
-            transform: "translate(-50%, -50%)",
-            width: "500px",
-            height: "500px",
-            background: "radial-gradient(circle, rgba(37, 99, 235, 0.08) 0%, transparent 70%)",
-            filter: "blur(60px)",
-            pointerEvents: "none"
-          }}
-        />
-
-        <div
-          style={{
-            maxWidth: "520px",
+            maxWidth: "440px",
             width: "100%",
             background: "#ffffff",
             border: "1px solid #bfdbfe",
-            borderRadius: "24px",
-            padding: "44px 36px",
+            borderRadius: "20px",
+            padding: "36px 28px",
             textAlign: "center",
-            boxShadow: "0 24px 60px rgba(15, 23, 42, 0.08)",
-            position: "relative",
-            zIndex: 1
+            boxShadow: "0 20px 45px rgba(15, 23, 42, 0.08)"
           }}
         >
-          {/* Smooth Dual-Ring Loading Spinner & Center Badge */}
-          <div style={{ position: "relative", width: "76px", height: "76px", margin: "0 auto 24px" }}>
-            <div
-              style={{
-                position: "absolute",
-                inset: 0,
-                border: "3.5px solid rgba(37, 99, 235, 0.15)",
-                borderTopColor: "#2563eb",
-                borderRightColor: "#3b82f6",
-                borderRadius: "50%",
-                animation: "spin 0.85s linear infinite",
-                willChange: "transform"
-              }}
-            />
-            <div
-              style={{
-                position: "absolute",
-                inset: "8px",
-                borderRadius: "50%",
-                background: "rgba(37, 99, 235, 0.08)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                boxShadow: "0 2px 10px rgba(37, 99, 235, 0.15)"
-              }}
-            >
-              <Sparkles size={28} color="#2563eb" />
-            </div>
-          </div>
-
-          <h2
-            style={{
-              fontSize: "22px",
-              fontWeight: 800,
-              marginBottom: "10px",
-              color: "#0f172a",
-              letterSpacing: "-0.02em"
-            }}
-          >
-            Preparing Classroom Environment
-          </h2>
-
-          <p
-            style={{
-              color: "#475569",
-              fontSize: "14.5px",
-              lineHeight: "1.6",
-              maxWidth: "400px",
-              margin: "0 auto 26px"
-            }}
-          >
-            Synchronizing encrypted video lectures, syllabus materials, and live classes...
-          </p>
-
-          {/* High-Contrast Feature Badges */}
           <div
             style={{
-              display: "flex",
-              justifyContent: "center",
-              gap: "8px",
-              flexWrap: "wrap",
-              marginBottom: "28px"
+              width: "46px",
+              height: "46px",
+              border: "3.5px solid rgba(37, 99, 235, 0.15)",
+              borderTopColor: "#2563eb",
+              borderRightColor: "#3b82f6",
+              borderRadius: "50%",
+              animation: "spin 0.85s linear infinite",
+              margin: "0 auto 18px",
+              willChange: "transform"
             }}
-          >
-            <span
-              style={{
-                padding: "6px 14px",
-                background: "#eff6ff",
-                border: "1px solid #bfdbfe",
-                borderRadius: "20px",
-                fontSize: "12px",
-                color: "#1d4ed8",
-                fontWeight: 700,
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "5px"
-              }}
-            >
-              <ShieldCheck size={13} color="#2563eb" /> Encrypted HLS Stream
-            </span>
-            <span
-              style={{
-                padding: "6px 14px",
-                background: "#f0f9ff",
-                border: "1px solid #bae6fd",
-                borderRadius: "20px",
-                fontSize: "12px",
-                color: "#0369a1",
-                fontWeight: 700,
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "5px"
-              }}
-            >
-              <Play size={12} color="#0284c7" /> Adaptive HD Player
-            </span>
-            <span
-              style={{
-                padding: "6px 14px",
-                background: "#eef2ff",
-                border: "1px solid #c7d2fe",
-                borderRadius: "20px",
-                fontSize: "12px",
-                color: "#4338ca",
-                fontWeight: 700,
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "5px"
-              }}
-            >
-              <Award size={13} color="#4f46e5" /> Verified Certificate
-            </span>
-          </div>
-
-          {/* Navigation fallback */}
-          <div style={{ borderTop: "1px solid #e2e8f0", paddingTop: "18px" }}>
-            <Link
-              href="/courses"
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "6px",
-                color: "#2563eb",
-                fontSize: "13.5px",
-                fontWeight: 700,
-                textDecoration: "none",
-                transition: "color 0.2s ease"
-              }}
-            >
-              <ArrowLeft size={14} /> Back to Course Catalog
-            </Link>
-          </div>
+          />
+          <h3 style={{ fontSize: "18px", fontWeight: 800, color: "#0f172a", marginBottom: "6px" }}>
+            Loading Classroom
+          </h3>
+          <p style={{ color: "#475569", fontSize: "13.5px", margin: 0, lineHeight: "1.5" }}>
+            Fetching course curriculum and video lectures...
+          </p>
         </div>
       </div>
     );
@@ -1750,6 +1681,7 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                       }
                     }}
                     onPlaying={() => {
+                      clearWaitingSpinnerTimer();
                       setIsPlaying(true);
                       setIsVideoLoading(false);
                       startupTimerRef.current?.markFirstFrame(videoRef.current, {
@@ -1757,10 +1689,25 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                         startupLevelIndex: startupLevelRef.current,
                       });
                     }}
-                    onPause={() => setIsPlaying(false)}
+                    onPause={() => {
+                      clearWaitingSpinnerTimer();
+                      setIsPlaying(false);
+                      setIsVideoLoading(false);
+                      if (videoRef.current) {
+                        const ct = videoRef.current.currentTime;
+                        lastTimeUiSyncRef.current = ct;
+                        setCurrentTime(ct);
+                      }
+                    }}
                     onWaiting={() => {
-                      if (hlsLoadStartedRef.current || isPlaying) {
-                        setIsVideoLoading(true);
+                      if ((hlsLoadStartedRef.current || isPlaying) && !waitingSpinnerTimerRef.current) {
+                        waitingSpinnerTimerRef.current = setTimeout(() => {
+                          waitingSpinnerTimerRef.current = null;
+                          const v = videoRef.current;
+                          if (v && !v.paused && v.readyState < 3) {
+                            setIsVideoLoading(true);
+                          }
+                        }, 280);
                       }
                     }}
                     onSeeking={() => {
@@ -1769,15 +1716,25 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                       }
                     }}
                     onSeeked={() => {
-                      if (videoRef.current && videoRef.current.readyState >= 3) {
-                        setIsVideoLoading(false);
+                      clearWaitingSpinnerTimer();
+                      if (videoRef.current) {
+                        const ct = videoRef.current.currentTime;
+                        lastTimeUiSyncRef.current = ct;
+                        setCurrentTime(ct);
+                        if (videoRef.current.readyState >= 3) {
+                          setIsVideoLoading(false);
+                        }
                       }
                     }}
                     onTimeUpdate={() => {
-                      if (videoRef.current) {
-                        setCurrentTime(videoRef.current.currentTime);
-                        if (videoRef.current.buffered.length > 0) {
-                          setBufferedTime(videoRef.current.buffered.end(videoRef.current.buffered.length - 1));
+                      const v = videoRef.current;
+                      if (!v) return;
+                      const nowCt = v.currentTime;
+                      if (Math.abs(nowCt - lastTimeUiSyncRef.current) >= 0.45) {
+                        lastTimeUiSyncRef.current = nowCt;
+                        setCurrentTime(nowCt);
+                        if (v.buffered.length > 0) {
+                          setBufferedTime(v.buffered.end(v.buffered.length - 1));
                         }
                       }
                     }}
@@ -1791,6 +1748,7 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                       setVideoPlaybackError(false);
                     }}
                     onCanPlay={() => {
+                      clearWaitingSpinnerTimer();
                       if (videoRef.current) {
                         videoRef.current.playbackRate = playbackSpeed;
                       }
@@ -1798,6 +1756,7 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                       setIsVideoLoading(false);
                     }}
                     onLoadedData={() => {
+                      clearWaitingSpinnerTimer();
                       setVideoPlaybackError(false);
                       setIsVideoLoading(false);
                     }}

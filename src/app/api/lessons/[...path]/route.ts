@@ -57,7 +57,7 @@ async function handleLessonProxy(
   const targetUrl = `${cleanBackend}/api/lessons/${subPath}${urlObj.search}`;
 
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 45000);
+  const timeoutId = setTimeout(() => controller.abort(), 60000);
   const onClientAbort = () => controller.abort();
   request.signal.addEventListener("abort", onClientAbort, { once: true });
 
