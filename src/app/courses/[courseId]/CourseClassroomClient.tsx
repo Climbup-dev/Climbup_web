@@ -39,6 +39,7 @@ import {
   ListVideo
 } from "lucide-react";
 
+import { QRCodeSVG } from "qrcode.react";
 import Navbar from "@/components/Navbar";
 import MobileNavTabs from "@/components/MobileNavTabs";
 import AuthModal from "@/components/AuthModal";
@@ -48,7 +49,12 @@ import { createClient } from "@/lib/supabase/client";
 import { 
   fetchCourseById,
   getUserEnrolledCourseIdsAsync, 
-  enrollInCourse, 
+  enrollInCourse,
+  fetchCoursePaymentInfo,
+  fetchMyPaymentStatus,
+  submitPaymentUtr,
+  type CoursePaymentInfo,
+  type UserPaymentStatusResult,
   getCompletedLessonIdsAsync, 
   toggleLessonCompletion,
 } from "@/lib/courses/coursesService";
@@ -817,7 +823,14 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
     return () => { isMounted = false; };
   }, [courseId]);
 
-  // Load enrollment and completions from Supabase
+  const [upiModalOpen, setUpiModalOpen] = useState(false);
+  const [paymentInfo, setPaymentInfo] = useState<CoursePaymentInfo | null>(null);
+  const [paymentStatusData, setPaymentStatusData] = useState<UserPaymentStatusResult | null>(null);
+  const [utrInput, setUtrInput] = useState("");
+  const [submittingUtr, setSubmittingUtr] = useState(false);
+  const [checkingPaymentStatus, setCheckingPaymentStatus] = useState(false);
+
+  // Load enrollment, payment verification status, and completions from Supabase/backend
   useEffect(() => {
     let isMounted = true;
     if (course) {
@@ -827,9 +840,17 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
       getCompletedLessonIdsAsync(course.id, currentUser?.id).then((completed) => {
         if (isMounted) setCompletedLessonIds(completed);
       });
+      if (currentUser && authToken && Number(course.price || 0) > 0) {
+        fetchMyPaymentStatus(course.id, authToken).then((statusRes) => {
+          if (isMounted && statusRes) {
+            setPaymentStatusData(statusRes);
+            if (statusRes.is_enrolled) setIsEnrolled(true);
+          }
+        });
+      }
     }
     return () => { isMounted = false; };
-  }, [course, currentUser?.id]);
+  }, [course, currentUser?.id, authToken]);
 
   // Automatically trigger AuthModal if visitor is not logged in
   useEffect(() => {
@@ -1134,6 +1155,73 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
     ? Math.round((completedLessonIds.length / totalLessonsCount) * 100) 
     : 0;
 
+  const coursePrice = Number(course.price || 0);
+  const isPaidCourse = coursePrice > 0;
+  const payStatus = paymentStatusData?.payment_status || "none";
+
+  const openUpiCheckoutModal = async () => {
+    if (!course) return;
+    setUpiModalOpen(true);
+    const info = await fetchCoursePaymentInfo(course.id);
+    if (info) setPaymentInfo(info);
+    if (authToken) {
+      const st = await fetchMyPaymentStatus(course.id, authToken);
+      if (st) {
+        setPaymentStatusData(st);
+        if (st.is_enrolled) {
+          setIsEnrolled(true);
+          setUpiModalOpen(false);
+          showToast(`Payment approved! Welcome to ${course.title}!`, "success");
+        }
+      }
+    }
+  };
+
+  const handleRefreshPaymentStatus = async () => {
+    if (!course || !authToken) return;
+    setCheckingPaymentStatus(true);
+    try {
+      const st = await fetchMyPaymentStatus(course.id, authToken);
+      if (st) setPaymentStatusData(st);
+      const enrolledIds = await getUserEnrolledCourseIdsAsync(currentUser?.id);
+      if (st?.is_enrolled || enrolledIds.includes(course.id)) {
+        setIsEnrolled(true);
+        setUpiModalOpen(false);
+        showToast(`Payment approved! Course ${course.title} unlocked.`, "success");
+      } else if (st?.payment_status === "pending") {
+        showToast("Payment verification is still pending admin approval.", "info");
+      } else if (st?.payment_status === "rejected") {
+        showToast(st.request?.rejection_reason || "Previous UTR was rejected. Please submit a valid UTR.", "error");
+      }
+    } finally {
+      setCheckingPaymentStatus(false);
+    }
+  };
+
+  const handleUtrSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!course || !authToken) return;
+    const clean = utrInput.replace(/\s+/g, "").toUpperCase();
+    if (!/^[A-Z0-9]{8,30}$/.test(clean)) {
+      showToast("Please enter a valid 8-30 character UPI UTR / Ref number.", "error");
+      return;
+    }
+    setSubmittingUtr(true);
+    try {
+      const res = await submitPaymentUtr(course.id, clean, authToken);
+      if (!res.ok) {
+        showToast(res.error || "Failed to submit UTR.", "error");
+        return;
+      }
+      setUtrInput("");
+      const st = await fetchMyPaymentStatus(course.id, authToken);
+      if (st) setPaymentStatusData(st);
+      showToast("UTR submitted! Admin will approve your access in 1 click shortly.", "success");
+    } finally {
+      setSubmittingUtr(false);
+    }
+  };
+
   const handleEnroll = async () => {
     if (!course) return;
     if (!currentUser) {
@@ -1141,7 +1229,19 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
       setAuthOpen(true);
       return;
     }
-    await enrollInCourse(course.id, currentUser.id);
+    if (isPaidCourse) {
+      await openUpiCheckoutModal();
+      return;
+    }
+    const result = await enrollInCourse(course.id, currentUser.id, authToken || undefined);
+    if (result.requiresPayment) {
+      await openUpiCheckoutModal();
+      return;
+    }
+    if (!result.enrolled) {
+      showToast(result.error || "Unable to complete enrollment.", "error");
+      return;
+    }
     setIsEnrolled(true);
     showToast(`You have successfully enrolled in ${course.title}!`, "success");
   };
@@ -1370,7 +1470,9 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
               type="button"
               onClick={handleEnroll}
               style={{
-                background: "linear-gradient(135deg, #38d399, #00c78c)",
+                background: payStatus === "pending"
+                  ? "linear-gradient(135deg, #f59e0b, #d97706)"
+                  : "linear-gradient(135deg, #38d399, #00c78c)",
                 border: "none",
                 borderRadius: "8px",
                 color: "#021526",
@@ -1381,7 +1483,11 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                 boxShadow: "0 0 16px rgba(37, 99, 235, 0.4)",
               }}
             >
-              Enroll Now (Free)
+              {isPaidCourse
+                ? payStatus === "pending"
+                  ? "Pending Verification (Status)"
+                  : `Enroll & Pay ₹${coursePrice}`
+                : "Enroll Now (Free)"}
             </button>
           ) : (
             <span className="enrolledStatusBadge">
@@ -1444,7 +1550,11 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                       className="btnJoinGoogleMeet"
                     >
                       <Lock size={15} />
-                      Enroll Free to Join Meet
+                      {isPaidCourse
+                        ? payStatus === "pending"
+                          ? "Payment Pending Approval"
+                          : `Pay ₹${coursePrice} to Join Meet`
+                        : "Enroll Free to Join Meet"}
                     </button>
                   ) : (
                     <button
@@ -1526,7 +1636,11 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                       boxShadow: "0 4px 16px rgba(37, 99, 235, 0.35)"
                     }}
                   >
-                    Enroll Free to Get Started
+                    {isPaidCourse
+                      ? payStatus === "pending"
+                        ? "Payment Pending Approval"
+                        : `Enroll & Pay ₹${coursePrice}`
+                      : "Enroll Free to Get Started"}
                   </button>
                 )}
               </div>
@@ -1536,14 +1650,30 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                   <div className="classroomLockedIconBadge">
                     <Lock size={30} color="#818cf8" />
                   </div>
-                  <span className="classroomLockedPill">PREMIUM ENROLLED ACCESS</span>
-                  <h3 className="classroomLockedTitle">Lesson Video is Locked</h3>
+                  <span className="classroomLockedPill">
+                    {isPaidCourse ? `PAID COURSE · ₹${coursePrice}` : "PREMIUM ENROLLED ACCESS"}
+                  </span>
+                  <h3 className="classroomLockedTitle">
+                    {payStatus === "pending" ? "Payment Verification Pending" : "Lesson Video is Locked"}
+                  </h3>
                   <p className="classroomLockedSubtitle">
-                    Enroll in <strong>{course.title}</strong> to unlock full HD video streaming, AI mentor guidance, hands-on assignments, and chapter quizzes.
+                    {payStatus === "pending" ? (
+                      <>
+                        Your UTR (<strong>{paymentStatusData?.request?.utr_number}</strong>) for <strong>{course.title}</strong> is waiting for 1-click Admin approval.
+                      </>
+                    ) : (
+                      <>
+                        Enroll in <strong>{course.title}</strong> to unlock full HD video streaming, AI mentor guidance, hands-on assignments, and chapter quizzes.
+                      </>
+                    )}
                   </p>
                   <button onClick={handleEnroll} className="classroomLockedEnrollBtn">
                     <GraduationCap size={18} />
-                    Enroll in Course to Watch
+                    {isPaidCourse
+                      ? payStatus === "pending"
+                        ? "View Pending Status & Refresh"
+                        : `Pay ₹${coursePrice} via UPI to Unlock`
+                      : "Enroll in Course to Watch"}
                   </button>
                   <div className="classroomLockedPerksGrid">
                     <div className="classroomLockedPerkItem">
@@ -2072,7 +2202,11 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                   </p>
                   <button onClick={handleEnroll} className="classroomToolLockedBtn" style={{ background: "linear-gradient(135deg, #059669, #047857)", boxShadow: "0 4px 14px rgba(5, 150, 105, 0.35)" }}>
                     <GraduationCap size={18} />
-                    Enroll to Download Resources
+                    {isPaidCourse
+                      ? payStatus === "pending"
+                        ? "Payment Pending Approval"
+                        : `Pay ₹${coursePrice} to Download Resources`
+                      : "Enroll to Download Resources"}
                   </button>
                 </div>
               ) : (
@@ -2542,6 +2676,191 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
           {renderCurriculumList()}
         </aside>
       </div>
+
+      {upiModalOpen && course && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 9999,
+            background: "rgba(15, 23, 42, 0.72)",
+            backdropFilter: "blur(6px)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: "16px",
+          }}
+          onClick={() => setUpiModalOpen(false)}
+        >
+          <div
+            style={{
+              width: "100%",
+              maxWidth: "440px",
+              background: "#ffffff",
+              borderRadius: "20px",
+              border: "1px solid #cbd5e1",
+              boxShadow: "0 24px 60px rgba(15, 23, 42, 0.25)",
+              padding: "24px",
+              color: "#0f172a",
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "12px", marginBottom: "14px" }}>
+              <div>
+                <span style={{ fontSize: "11px", fontWeight: 700, letterSpacing: "0.05em", color: "#2563eb", textTransform: "uppercase" }}>
+                  Secure Course Checkout
+                </span>
+                <h3 style={{ fontSize: "19px", fontWeight: 800, margin: "3px 0 0", color: "#0f172a" }}>
+                  {course.title}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setUpiModalOpen(false)}
+                style={{ background: "#f1f5f9", border: "none", borderRadius: "8px", width: "32px", height: "32px", cursor: "pointer", fontWeight: 700, color: "#475569" }}
+              >
+                ×
+              </button>
+            </div>
+
+            {payStatus === "pending" && paymentStatusData?.request ? (
+              <div style={{ background: "#fffbeb", border: "1px solid #fde68a", borderRadius: "14px", padding: "18px", textAlign: "center" }}>
+                <div style={{ fontSize: "15px", fontWeight: 800, color: "#92400e", marginBottom: "6px" }}>
+                  Verification Pending
+                </div>
+                <p style={{ fontSize: "13px", color: "#78350f", margin: "0 0 12px", lineHeight: "1.5" }}>
+                  Submitted UTR: <strong>{paymentStatusData.request.utr_number}</strong> for <strong>₹{paymentStatusData.request.amount}</strong>.<br />
+                  Course unlocks immediately after Admin approves.
+                </p>
+                <button
+                  type="button"
+                  onClick={handleRefreshPaymentStatus}
+                  disabled={checkingPaymentStatus}
+                  style={{
+                    padding: "10px 18px",
+                    borderRadius: "10px",
+                    border: "none",
+                    background: "linear-gradient(135deg, #2563eb, #1d4ed8)",
+                    color: "#ffffff",
+                    fontWeight: 700,
+                    fontSize: "13px",
+                    cursor: "pointer",
+                  }}
+                >
+                  {checkingPaymentStatus ? "Checking..." : "Refresh Approval Status"}
+                </button>
+              </div>
+            ) : (
+              <>
+                {payStatus === "rejected" && paymentStatusData?.request && (
+                  <div style={{ background: "#fef2f2", border: "1px solid #fecaca", borderRadius: "10px", padding: "10px 12px", marginBottom: "14px", fontSize: "12.5px", color: "#991b1b" }}>
+                    <strong>Previous UTR Rejected:</strong> {paymentStatusData.request.rejection_reason || "Please verify your UTR and submit again."}
+                  </div>
+                )}
+
+                <div style={{ background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: "14px", padding: "16px", textAlign: "center", marginBottom: "16px" }}>
+                  <div style={{ fontSize: "13px", color: "#475569", marginBottom: "6px" }}>
+                    Pay Exact Amount via Any UPI App
+                  </div>
+                  <div style={{ fontSize: "26px", fontWeight: 900, color: "#0f172a", marginBottom: "12px" }}>
+                    ₹{(paymentInfo?.price ?? coursePrice).toLocaleString("en-IN")}
+                  </div>
+
+                  {paymentInfo?.upi_configured && paymentInfo.upi_id ? (
+                    (() => {
+                      const amt = paymentInfo.price ?? coursePrice;
+                      const upiUri = `upi://pay?pa=${encodeURIComponent(paymentInfo.upi_id)}&pn=${encodeURIComponent(paymentInfo.upi_name || "PractQ Education")}&am=${encodeURIComponent(String(amt))}&cu=INR&tn=${encodeURIComponent(`Course ${course.id.slice(-6)}`)}`;
+                      return (
+                        <>
+                          <div style={{ display: "inline-block", padding: "10px", background: "#ffffff", borderRadius: "12px", border: "1px solid #e2e8f0", marginBottom: "10px" }}>
+                            <QRCodeSVG value={upiUri} size={164} />
+                          </div>
+                          <div style={{ fontSize: "12.5px", color: "#334155", marginBottom: "10px", display: "flex", alignItems: "center", justifyContent: "center", gap: "8px", flexWrap: "wrap" }}>
+                            <span>UPI ID: <strong>{paymentInfo.upi_id}</strong></span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                navigator.clipboard?.writeText(paymentInfo.upi_id);
+                                showToast("UPI ID copied!", "success");
+                              }}
+                              style={{ padding: "3px 8px", borderRadius: "6px", border: "1px solid #cbd5e1", background: "#ffffff", fontSize: "11px", fontWeight: 700, cursor: "pointer" }}
+                            >
+                              Copy
+                            </button>
+                          </div>
+                          <a
+                            href={upiUri}
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: "6px",
+                              padding: "8px 16px",
+                              borderRadius: "8px",
+                              background: "#eff6ff",
+                              border: "1px solid #bfdbfe",
+                              color: "#1d4ed8",
+                              fontSize: "12.5px",
+                              fontWeight: 700,
+                              textDecoration: "none",
+                            }}
+                          >
+                            Open GPay / PhonePe / Paytm
+                          </a>
+                        </>
+                      );
+                    })()
+                  ) : (
+                    <div style={{ padding: "14px", fontSize: "13px", color: "#b45309", background: "#fffbeb", borderRadius: "10px" }}>
+                      Payment UPI ID is being finalized by the instructor. Please check back shortly.
+                    </div>
+                  )}
+                </div>
+
+                {paymentInfo?.upi_configured && (
+                  <form onSubmit={handleUtrSubmit}>
+                    <label style={{ display: "block", fontSize: "12.5px", fontWeight: 700, color: "#334155", marginBottom: "6px" }}>
+                      Enter 12-Digit UPI UTR / Reference Number *
+                    </label>
+                    <input
+                      type="text"
+                      value={utrInput}
+                      onChange={(e) => setUtrInput(e.target.value)}
+                      placeholder="e.g. 431298451209"
+                      required
+                      style={{
+                        width: "100%",
+                        padding: "11px 12px",
+                        borderRadius: "10px",
+                        border: "1px solid #cbd5e1",
+                        fontSize: "14px",
+                        marginBottom: "12px",
+                        boxSizing: "border-box",
+                      }}
+                    />
+                    <button
+                      type="submit"
+                      disabled={submittingUtr}
+                      style={{
+                        width: "100%",
+                        padding: "12px",
+                        borderRadius: "10px",
+                        border: "none",
+                        background: "linear-gradient(135deg, #2563eb, #1d4ed8)",
+                        color: "#ffffff",
+                        fontWeight: 700,
+                        fontSize: "14px",
+                        cursor: "pointer",
+                      }}
+                    >
+                      {submittingUtr ? "Submitting UTR..." : "Submit UTR for Verification"}
+                    </button>
+                  </form>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       {authOpen && (
         <AuthModal

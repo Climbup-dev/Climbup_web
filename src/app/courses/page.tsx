@@ -201,7 +201,7 @@ function CoursesContent() {
                   </span>
 
                   <span className="cardLevelBadge">
-                    {course.level}
+                    {course.level} · {Number(course.price || 0) > 0 ? `₹${Number(course.price).toLocaleString("en-IN")}` : "Free"}
                   </span>
                 </div>
 

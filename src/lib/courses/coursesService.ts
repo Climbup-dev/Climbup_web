@@ -202,36 +202,153 @@ export async function getUserEnrolledCourseIdsAsync(userId?: string): Promise<st
       console.warn("[getUserEnrolledCourseIdsAsync] Supabase query fallback:", err);
     }
   }
-  return getUserEnrolledCourseIds();
+  return [];
 }
 
-export async function enrollInCourse(courseId: string, userId?: string): Promise<void> {
-  // 1. Instant local cache update
-  if (typeof window !== "undefined") {
+async function callCourseApi(path: string, init: RequestInit = {}): Promise<Response> {
+  const envUrl =
+    typeof window !== "undefined"
+      ? (process.env.NEXT_PUBLIC_RAG_SERVER_URL || process.env.NEXT_PUBLIC_PYTHON_BACKEND_URL || "")
+      : "";
+  const cleanBase = envUrl && envUrl.startsWith("http") ? envUrl.replace(/\/+$/, "") : "";
+  if (cleanBase) {
     try {
-      const current = getUserEnrolledCourseIds();
-      if (!current.includes(courseId)) {
-        current.push(courseId);
-        localStorage.setItem("climbup_enrolled_courses", JSON.stringify(current));
-      }
-    } catch (err) {
-      console.error("Local enrollment cache failed:", err);
+      return await fetch(`${cleanBase}${path}`, init);
+    } catch {
+      // Fall through to Next.js rewrite proxy
     }
   }
+  return fetch(path, init);
+}
 
-  // 2. Real Supabase sync if user is logged in
-  if (userId) {
-    try {
-      const supabase = createClient();
-      await supabase
-        .from("course_enrollments")
-        .upsert(
-          { user_id: userId, course_id: courseId, progress_percentage: 0 },
-          { onConflict: "user_id,course_id" }
-        );
-    } catch (err) {
-      console.warn("[enrollInCourse] Supabase enrollment sync error:", err);
+export interface EnrollCourseResult {
+  enrolled: boolean;
+  requiresPayment?: boolean;
+  error?: string;
+}
+
+/**
+ * Enrolls only via backend-verified /api/courses/{id}/enroll-free.
+ * Paid courses are strictly blocked from client-side bypass.
+ */
+export async function enrollInCourse(
+  courseId: string,
+  userId?: string,
+  authToken?: string
+): Promise<EnrollCourseResult> {
+  if (!userId || !authToken) {
+    return { enrolled: false, error: "Please sign in to enroll." };
+  }
+  try {
+    const res = await callCourseApi(`/api/courses/${encodeURIComponent(courseId)}/enroll-free`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${authToken}`,
+        "Content-Type": "application/json",
+      },
+      cache: "no-store",
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.enrolled) {
+      if (typeof window !== "undefined") {
+        const current = getUserEnrolledCourseIds();
+        if (!current.includes(courseId)) {
+          current.push(courseId);
+          localStorage.setItem("climbup_enrolled_courses", JSON.stringify(current));
+        }
+      }
+      return { enrolled: true };
     }
+    if (res.status === 402) {
+      return {
+        enrolled: false,
+        requiresPayment: true,
+        error: data?.detail || "Payment verification required for this course.",
+      };
+    }
+    return { enrolled: false, error: data?.detail || "Enrollment could not be completed." };
+  } catch {
+    return { enrolled: false, error: "Unable to reach enrollment server. Please retry." };
+  }
+}
+
+export interface CoursePaymentInfo {
+  course_id: string;
+  course_title: string;
+  price: number;
+  is_free: boolean;
+  upi_configured: boolean;
+  upi_id: string;
+  upi_name: string;
+}
+
+export async function fetchCoursePaymentInfo(courseId: string): Promise<CoursePaymentInfo | null> {
+  try {
+    const res = await callCourseApi(`/api/courses/${encodeURIComponent(courseId)}/payment-info`, {
+      cache: "no-store",
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export interface UserPaymentStatusResult {
+  is_enrolled: boolean;
+  payment_status: "none" | "pending" | "approved" | "rejected";
+  request: {
+    id: string;
+    utr_number: string;
+    amount: number;
+    status: string;
+    rejection_reason?: string;
+    created_at?: string;
+  } | null;
+}
+
+export async function fetchMyPaymentStatus(
+  courseId: string,
+  authToken?: string
+): Promise<UserPaymentStatusResult | null> {
+  if (!authToken) return null;
+  try {
+    const res = await callCourseApi(
+      `/api/payments/my-status?course_id=${encodeURIComponent(courseId)}`,
+      {
+        headers: { Authorization: `Bearer ${authToken}` },
+        cache: "no-store",
+      }
+    );
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function submitPaymentUtr(
+  courseId: string,
+  utrNumber: string,
+  authToken?: string
+): Promise<{ ok: boolean; error?: string; request?: any }> {
+  if (!authToken) return { ok: false, error: "Please sign in first." };
+  try {
+    const res = await callCourseApi(`/api/payments/submit`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${authToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ course_id: courseId, utr_number: utrNumber }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      return { ok: true, request: data?.request };
+    }
+    return { ok: false, error: data?.detail || "Could not submit UTR." };
+  } catch {
+    return { ok: false, error: "Network error submitting UTR. Please retry." };
   }
 }
 

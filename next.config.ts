@@ -90,6 +90,14 @@ const nextConfig: NextConfig = {
         source: '/api/live/:path*',
         destination: `${ragServer}/api/live/:path*`,
       });
+      rewritesList.push({
+        source: '/api/payments/:path*',
+        destination: `${ragServer}/api/payments/:path*`,
+      });
+      rewritesList.push({
+        source: '/api/courses/:path*',
+        destination: `${ragServer}/api/courses/:path*`,
+      });
     }
     return rewritesList;
   },
