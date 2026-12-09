@@ -539,7 +539,8 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
     }
 
     async function initEncryptedHLS() {
-      const isAuthorized = isEnrolled || !!activeLesson?.is_free_preview;
+      const courseIsPaid = Number(course?.price || 0) > 0;
+      const isAuthorized = isEnrolled || (!courseIsPaid && !!activeLesson?.is_free_preview);
       if (!isAuthorized) {
         setIsVideoLoading(false);
         return;
@@ -783,6 +784,7 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
   }, [
     activeLesson?.id,
     activeLesson?.is_free_preview,
+    course?.price,
     resolvedVideo.isDirectVideo,
     useDrivePlayer,
     authToken,
@@ -1402,10 +1404,10 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                           }
                           handleToggleLesson(lesson.id);
                         }}
-                        title={!isEnrolled && !lesson.is_free_preview ? "Enroll to unlock" : isDone ? "Mark as incomplete" : "Mark as completed"}
+                        title={!isEnrolled && (isPaidCourse || !lesson.is_free_preview) ? "Enroll to unlock" : isDone ? "Mark as incomplete" : "Mark as completed"}
                         style={{ cursor: "pointer", display: "grid", placeItems: "center", flexShrink: 0 }}
                       >
-                        {!isEnrolled && !lesson.is_free_preview ? (
+                        {!isEnrolled && (isPaidCourse || !lesson.is_free_preview) ? (
                           <Lock size={14} color="#94a3b8" />
                         ) : isDone ? (
                           <CheckCircle2 size={16} color="#2563eb" />
@@ -1419,7 +1421,7 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                     </div>
 
                     <div style={{ display: "flex", alignItems: "center", gap: "6px", flexShrink: 0 }}>
-                      {lesson.is_free_preview && (
+                      {!isPaidCourse && lesson.is_free_preview && (
                         <span style={{ fontSize: "10px", fontWeight: 700, color: "#059669", background: "rgba(16, 185, 129, 0.12)", border: "1px solid rgba(16, 185, 129, 0.3)", padding: "1px 5px", borderRadius: "4px" }}>
                           FREE
                         </span>
@@ -1644,7 +1646,7 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                   </button>
                 )}
               </div>
-            ) : !isEnrolled && !activeLesson?.is_free_preview ? (
+            ) : !isEnrolled && (isPaidCourse || !activeLesson?.is_free_preview) ? (
               <div className="classroomLockedOverlay">
                 <div className="classroomLockedCard">
                   <div className="classroomLockedIconBadge">
@@ -2554,7 +2556,7 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                                       }
                                       handleToggleLesson(lesson.id);
                                     }}
-                                    title={!isEnrolled && !lesson.is_free_preview ? "Enroll to unlock" : isDone ? "Mark as incomplete" : "Mark as completed"}
+                                    title={!isEnrolled && (isPaidCourse || !lesson.is_free_preview) ? "Enroll to unlock" : isDone ? "Mark as incomplete" : "Mark as completed"}
                                     style={{
                                       cursor: "pointer",
                                       display: "grid",
@@ -2564,7 +2566,7 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                                       height: "22px",
                                     }}
                                   >
-                                    {!isEnrolled && !lesson.is_free_preview ? (
+                                    {!isEnrolled && (isPaidCourse || !lesson.is_free_preview) ? (
                                       <Lock size={15} color="#94a3b8" />
                                     ) : isDone ? (
                                       <CheckCircle2 size={18} color="#10b981" />
@@ -2608,7 +2610,7 @@ export default function CourseClassroomClient({ courseId }: { courseId: string }
                                   gap: "6px",
                                   flexShrink: 0,
                                 }}>
-                                  {lesson.is_free_preview && (
+                                  {!isPaidCourse && lesson.is_free_preview && (
                                     <span style={{ fontSize: "10px", fontWeight: 700, color: "#059669", background: "rgba(16, 185, 129, 0.12)", border: "1px solid rgba(16, 185, 129, 0.3)", padding: "1px 5px", borderRadius: "4px" }}>
                                       FREE
                                     </span>
